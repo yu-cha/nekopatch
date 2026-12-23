@@ -12,19 +12,25 @@ const integrityOf = (body: string) =>
 /** 配信元の代わり。files はアドレス → 中身 */
 class Server {
   readonly files = new Map<string, string>();
+  /** ブラウザの控え（GitHub Pages では 10 分）。控えを使わない頼み方でなければ、前の返事が返る */
+  private readonly remembered = new Map<string, string>();
   online = true;
   status = 200;
   /** 返事をここまで待たせる */
   hold: Promise<void> = Promise.resolve();
 
   async fetch(request: Request): Promise<Response> {
+    // 本物の控えは通信なしでも返るが、10 分で切れるので、当てにしない側で確かめる
     if (!this.online) throw new TypeError("Failed to fetch");
     await this.hold;
     if (this.status !== 200) return new Response("壊れている", { status: this.status });
-    const body = this.files.get(request.url.replace(/[?#].*$/, ""));
+    const url = request.url.replace(/[?#].*$/, "");
+    const remembered = request.cache === "default" ? this.remembered.get(url) : undefined;
+    const body = remembered ?? this.files.get(url);
     if (body === undefined) return new Response("ありません", { status: 404 });
     if (request.integrity !== "" && request.integrity !== integrityOf(body))
       throw new TypeError("integrity が合わない");
+    this.remembered.set(url, body);
     return new Response(body);
   }
 }
@@ -192,8 +198,10 @@ describe("一度開いたあとは通信なしで開ける", () => {
     const t = setUp();
     t.publish("1");
     const offline = await t.install("1");
-    t.server.status = 503;
-    expect(await openPage(offline)).toBe("ページ 1");
+    for (const status of [500, 502, 503]) {
+      t.server.status = status;
+      expect(await openPage(offline)).toBe("ページ 1");
+    }
   });
 
   it("取り置きが使えなくても通信があれば今までどおり開く", async () => {
@@ -231,6 +239,7 @@ describe("新しい版に切り替わる", () => {
     const t = setUp();
     t.publish("1");
     const offline = await t.install("1");
+    expect(await openPage(offline)).toBe("ページ 1");
     t.publish("2");
     // まだ前の版の仕組みが動いている
     expect(await openPage(offline)).toBe("ページ 2");
@@ -246,6 +255,17 @@ describe("新しい版に切り替わる", () => {
     t.server.online = false;
     expect(await openPage(offline)).toBe("ページ 2");
     expect([...t.shelf.caches.keys()]).toEqual(["nekopatch-main-v-2"]);
+  });
+
+  it("ブラウザに古い控えがあっても、新しい版を取っておける", async () => {
+    const t = setUp();
+    t.publish("1");
+    // 仕組みが入る前に、普通に開いた
+    await t.server.fetch(new Request(MAIN));
+    t.publish("2");
+    const offline = await t.install("2");
+    t.server.online = false;
+    expect(await openPage(offline)).toBe("ページ 2");
   });
 
   it("新しい版を取り終えられなければ前の版の取り置きで開く", async () => {

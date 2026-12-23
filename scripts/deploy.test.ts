@@ -8,9 +8,10 @@ import {
   gitIn,
   publishedProblems,
   replaceDir,
-  TRIAL_DIR,
   treeFromDir,
+  waitForPublish,
 } from "./deploy.ts";
+import { TRIAL_DIR } from "./offline-build.ts";
 
 let dir: string;
 let git: Git;
@@ -96,6 +97,45 @@ describe("配信のあとの確かめ", () => {
       `${site}: 中身が配信したものと違います`,
       `${site}assets/a.js: 404`,
     ]);
+  });
+
+  /** 時計を進めながら、配信元の中身を順に変える */
+  function publishing(steps: Record<string, string>[]) {
+    let clock = 0;
+    let step = 0;
+    return {
+      download: (url: string) => published(steps[Math.min(step, steps.length - 1)] ?? {})(url),
+      now: () => clock,
+      sleep: async (ms: number) => {
+        clock += ms;
+        step++;
+      },
+      steps: () => step,
+    };
+  }
+  const sw = { path: "sw.js", integrity: integrity("新しい仕組み") };
+  const done = {
+    [`${site}sw.js`]: "新しい仕組み",
+    [site]: "新しいページ",
+    [`${site}assets/a.js`]: "プログラム",
+  };
+
+  it("仕組みが反映されても、ほかのファイルが古い間は待つ", async () => {
+    const ports = publishing([
+      { ...done, [`${site}sw.js`]: "古い仕組み" },
+      { ...done, [site]: "古いページ" },
+      done,
+    ]);
+    expect(await waitForPublish(site, sw, expected, ports)).toEqual([]);
+    expect(ports.steps()).toBe(2);
+  });
+
+  it("時間内にそろわなければ、違うファイルを知らせて終わる", async () => {
+    const ports = publishing([{ ...done, [site]: "古いページ" }]);
+    expect(await waitForPublish(site, sw, expected, ports)).toEqual([
+      `${site}: 中身が配信したものと違います`,
+    ]);
+    expect(ports.now()).toBe(10 * 60_000);
   });
 
   it("通信が切れても、例外にせずに知らせる", async () => {

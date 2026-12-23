@@ -36,6 +36,8 @@ class Site {
   mode: "normal" | "silent" | "broken" = "normal";
   /** ここに入れた場所は 404 にする */
   readonly missing = new Set<string>();
+  /** 頼まれた場所。仕組みが取り置きを試したかを見るのに使う */
+  readonly requested = new Set<string>();
   port = 0;
   private server: Server | null = null;
 
@@ -45,6 +47,7 @@ class Site {
 
   async up(): Promise<void> {
     const server = createServer((req, res) => {
+      this.requested.add(new URL(req.url ?? "/", "http://x").pathname);
       if (this.mode === "silent") return;
       if (this.mode === "broken") return void res.writeHead(503).end("broken");
       const path = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
@@ -185,6 +188,14 @@ async function main(): Promise<void> {
     }, history);
     const savedHistory = () => other.evaluate(() => localStorage.getItem("nekopatch-history-v1"));
 
+    // 通信なしにする。ブラウザの控え（10 分）も消す。控えが残っていると、取り置きが効いていなくても
+    // 控えから読めてしまい、10 分過ぎたら開けない、という壊れに気づけない（取り置きは、消しても残る）
+    const devtools = await context.newCDPSession(other);
+    const goOffline = async () => {
+      await site.down();
+      await devtools.send("Network.clearBrowserCache");
+    };
+
     // 1. 一度開く
     const first = await open(context, main);
     const stored = await until(
@@ -203,10 +214,28 @@ async function main(): Promise<void> {
     });
     console.log(`     取り置き: ${size.files} ファイル、${(size.bytes / 1e6).toFixed(2)}MB`);
     const [mainCache] = (await cacheNames(first)).filter((n) => n.startsWith("nekopatch-main-v-"));
+    // 備考に書いた珍しい字。先に取っておく一覧には無い字を、一度出す
+    const rareFont = (page: Page) =>
+      page.evaluate(async () => {
+        const faces = await document.fonts.load("500 16px 'Zen Maru Gothic'", "鬱").catch(() => []);
+        return faces.length > 0 && faces.every((face) => face.status === "loaded");
+      });
+    const rareKept = () =>
+      other.evaluate(async () => {
+        const cache = await caches.open("nekopatch-main-fonts");
+        return (await cache.keys()).length;
+      });
+    check(
+      "珍しい字の形は、先に取っておかず、一度出したら取っておく",
+      (await rareKept()) === 0 &&
+        (await rareFont(first)) &&
+        (await until(async () => (await rareKept()) === 1)),
+      await rareKept(),
+    );
     await first.close();
 
     // 2. 通信なしで開いて遊ぶ
-    await site.down();
+    await goOffline();
     const offline = await context.newPage();
     const failed: string[] = [];
     offline.on("requestfailed", (r) => failed.push(r.url()));
@@ -232,6 +261,11 @@ async function main(): Promise<void> {
         await offline.locator("#board > *").count(),
       );
     }
+    check(
+      "通信なしで、問題作りの部品が動いている",
+      offline.workers().some((worker) => worker.url().includes("/assets/worker-")),
+      offline.workers().map((worker) => worker.url()),
+    );
     // 隠れている文（クリアの画面など）も含めた、ページの全部の文で確かめる
     const fonts = await offline.evaluate(() =>
       Promise.all(
@@ -281,7 +315,7 @@ async function main(): Promise<void> {
       await cacheNames(trialPage),
     );
     await trialPage.close();
-    await site.down();
+    await goOffline();
     check(
       "通信なしで、本物と確かめ用がそれぞれの版で開く",
       (await versionAt(context, trial)).join() === "確かめ用1,確かめ用1" &&
@@ -307,21 +341,65 @@ async function main(): Promise<void> {
     site.mode = "normal";
     await site.up();
 
-    // 5. 新しい版。まず、ファイルが 1 つ足りない配信
+    // 5. 新しい版。前の版のページの控えを、ブラウザに持たせてから入れ替える
+    await (await open(context, main)).close();
+    /** 新しい版の取り置きを試して、失敗し、前の版が残ったか。icon-512.png を頼むのは、取り置きだけ */
+    const refused = async (page: Page): Promise<boolean> => {
+      const tried = await until(async () => site.requested.has("/nekopatch/icon-512.png"));
+      const settled = await until(() =>
+        page.evaluate(async () => {
+          const registration = await navigator.serviceWorker.getRegistration();
+          return registration?.installing === null && registration.waiting === null;
+        }),
+      );
+      // 誤って入れ替わるなら、このすぐあと
+      await new Promise((r) => setTimeout(r, 1000));
+      return tried && settled && (await cacheNames(page)).includes(mainCache ?? "");
+    };
+
+    // 5-1. ファイルが 1 つ足りない配信
     publish("main2");
     site.missing.add("/nekopatch/icon-512.png");
+    site.requested.clear();
+    const partial = await open(context, main);
     check(
       "新しい版が、開いた 1 回目に出る",
-      (await versionAt(context, main)).join() === "本物2,本物2",
+      (await versionOf(partial)).join() === "本物2,本物2",
+      await versionOf(partial),
     );
-    await new Promise((r) => setTimeout(r, 1500));
-    await site.down();
+    check(
+      "ファイルが足りない版は、取り置きを試して断る",
+      await refused(partial),
+      await cacheNames(partial),
+    );
+    await partial.close();
+    await goOffline();
     check(
       "新しい版がそろわなければ、通信なしでは前の版が開く",
       (await versionAt(context, main)).join() === "本物1,本物1",
     );
     await site.up();
     site.missing.clear();
+
+    // 5-2. ページだけ前の版のままの配信（配信の入れ替わりの途中）
+    cpSync(join(work, "main1/index.html"), join(site.root, "nekopatch/index.html"));
+    site.requested.clear();
+    const mixed = await open(context, main);
+    check(
+      "中身が食い違う版は、取り置きを試して断る",
+      await refused(mixed),
+      await cacheNames(mixed),
+    );
+    await mixed.close();
+    await goOffline();
+    check(
+      "中身が食い違っても、通信なしでは前の版が開く",
+      (await versionAt(context, main)).join() === "本物1,本物1",
+    );
+    await site.up();
+
+    // 5-3. 全部そろった配信
+    publish("main2");
     const updated = await open(context, main);
     const replaced = await until(async () => {
       const names = (await cacheNames(updated)).filter((n) => n.startsWith("nekopatch-main-v-"));
@@ -336,8 +414,11 @@ async function main(): Promise<void> {
       await cacheNames(updated),
     );
     await updated.close();
-    await site.down();
+    await goOffline();
     check("通信なしで、新しい版が開く", (await versionAt(context, main)).join() === "本物2,本物2");
+    const rare = await open(context, main);
+    check("版が替わっても、通信なしで珍しい字の形が出る", await rareFont(rare));
+    await rare.close();
     check(
       "版が替わっても、今までの記録がそのまま",
       (await savedHistory()) === history,

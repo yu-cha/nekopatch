@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,7 +36,7 @@ function fontTable(name: string): [part: string, ranges: [number, number][]][] {
 
 describe("取っておく一覧", () => {
   it("画面の文の字の形はすべて取っておく", () => {
-    const kept = offlineBuild(dist, false, "preview").files.map((file) => file.path);
+    const kept = offlineBuild(dist, false).files.map((file) => file.path);
     const scripts = all().filter((p) => p.startsWith("assets/") && p.endsWith(".js"));
     const characters = new Set([read("index.html"), ...scripts.map(read)].join(""));
     // ページの文と、プログラムの中の文の両方を見ていること
@@ -62,7 +62,7 @@ describe("取っておく一覧", () => {
   });
 
   it("一覧のファイルはどれも配信するファイルにあり、中身のハッシュが合う。sw.js に埋め込まれている", () => {
-    const { files } = offlineBuild(dist, false, "preview");
+    const { files } = offlineBuild(dist, false);
     const sw = read("sw.js");
     for (const { path, integrity } of files) {
       const body = readFileSync(join(dist, path === "./" ? "index.html" : path));
@@ -70,18 +70,35 @@ describe("取っておく一覧", () => {
       expect(sw).toContain(integrity);
     }
     const paths = files.map((file) => file.path);
-    expect(paths).toContain("./");
-    expect(paths).toContain("manifest.webmanifest");
-    // 字の形を除けば、プログラムと見た目のファイルは全部入る
-    for (const path of all().filter((p) => /^assets\/.*\.(js|css)$/.test(p)))
-      expect(paths).toContain(path);
-    expect(
-      paths.some((p) => p === "sw.js" || p === "index.html" || p.startsWith("licenses/")),
-    ).toBe(false);
+    // 字の形、仕組みそのもの、使用条件の文、配信元への印（.nojekyll）のほかは、アイコンも含めて全部入る
+    const others = all().filter(
+      (p) =>
+        !p.endsWith(".woff2") && !["sw.js", ".nojekyll"].includes(p) && !p.startsWith("licenses/"),
+    );
+    expect(others).toContain("icon-192.png");
+    expect(paths.filter((p) => !p.endsWith(".woff2")).sort()).toEqual(
+      others.map((p) => (p === "index.html" ? "./" : p)).sort(),
+    );
+  });
+
+  it("中身が 1 つでも変われば、版の名前が変わる", () => {
+    const small = mkdtempSync(join(tmpdir(), "nekopatch-small-"));
+    try {
+      const versionWith = (icon: string) => {
+        writeFileSync(join(small, "index.html"), "ページ");
+        writeFileSync(join(small, "icon-192.png"), icon);
+        return offlineBuild(small, false).version;
+      };
+      const before = versionWith("絵");
+      expect(versionWith("別の絵")).not.toBe(before);
+      expect(versionWith("絵")).toBe(before);
+    } finally {
+      rmSync(small, { recursive: true, force: true });
+    }
   });
 
   it("画面に要らない字の形は、先に取っておかない（取っておくのは 2MB まで）", () => {
-    const { files } = offlineBuild(dist, false, "preview");
+    const { files } = offlineBuild(dist, false);
     const size = files.reduce(
       (sum, { path }) =>
         sum + readFileSync(join(dist, path === "./" ? "index.html" : path)).byteLength,
@@ -91,8 +108,8 @@ describe("取っておく一覧", () => {
   });
 
   it("本物と確かめ用で取り置きの名前を分け、確かめ用の場所には手を出さない", () => {
-    const main = offlineBuild(dist, false, "preview");
-    const trial = offlineBuild(dist, true, "preview");
+    const main = offlineBuild(dist, false);
+    const trial = offlineBuild(dist, true);
     expect(main.prefix.startsWith(trial.prefix) || trial.prefix.startsWith(main.prefix)).toBe(
       false,
     );

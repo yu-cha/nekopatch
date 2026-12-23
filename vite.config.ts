@@ -1,6 +1,5 @@
 import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
-import { TRIAL_DIR } from "./scripts/deploy.ts";
 import { offline } from "./scripts/offline-build.ts";
 
 // ホーム画面に追加したときの名前とアイコン（Web App Manifest）。
@@ -45,7 +44,7 @@ export default defineConfig(({ mode }) => ({
     assetsInlineLimit: 0,
   },
   worker: { format: "es" },
-  plugins: [webManifest(mode === "trial"), ...offline(mode === "trial", TRIAL_DIR)],
+  plugins: [webManifest(mode === "trial"), ...offline(mode === "trial")],
   test: {
     include: ["src/**/*.test.ts", "scripts/**/*.test.ts"],
     // ほかのセッションの作業でマシンが混んでいると、問題作りや git を使うテストが 5 秒（既定）を超える

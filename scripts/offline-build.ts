@@ -9,6 +9,8 @@ import { build, type Plugin } from "vite";
 import type { OfflineBuild } from "../src/ui/web/offline/worker-steps.ts";
 
 const ROOT = join(import.meta.dirname, "..");
+/** 確かめ用のページの場所（本物の場所の下） */
+export const TRIAL_DIR = "preview";
 const FONT_PACKAGES = ["@fontsource/mochiy-pop-one", "@fontsource/zen-maru-gothic"];
 
 /** 字の形のファイル（1 つの字体を、字の範囲ごとに分けたもの） */
@@ -86,14 +88,13 @@ export function offlineFiles(dist: string): OfflineBuild["files"] {
     }));
 }
 
-/** trialDir は、本物の場所の下にある、確かめ用のページの場所 */
-export function offlineBuild(dist: string, trial: boolean, trialDir: string): OfflineBuild {
+export function offlineBuild(dist: string, trial: boolean): OfflineBuild {
   const files = offlineFiles(dist);
   return {
     prefix: trial ? "nekopatch-preview-" : "nekopatch-main-",
     version: createHash("sha256").update(JSON.stringify(files)).digest("hex").slice(0, 12),
     files,
-    leaveAlone: [`${trialDir}/`],
+    leaveAlone: [`${TRIAL_DIR}/`],
   };
 }
 
@@ -102,7 +103,7 @@ export function woff2Only(css: string): string {
   return css.replace(/,\s*url\([^)]*\.woff\)\s*format\(["']woff["']\)/g, "");
 }
 
-export function offline(trial: boolean, trialDir: string): Plugin[] {
+export function offline(trial: boolean): Plugin[] {
   let dist = "";
   return [
     {
@@ -132,7 +133,7 @@ export function offline(trial: boolean, trialDir: string): Plugin[] {
           root: ROOT,
           publicDir: false,
           logLevel: "warn",
-          define: { __OFFLINE_BUILD__: JSON.stringify(offlineBuild(dist, trial, trialDir)) },
+          define: { __OFFLINE_BUILD__: JSON.stringify(offlineBuild(dist, trial)) },
           build: {
             outDir: dist,
             emptyOutDir: false,

@@ -13,10 +13,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { offlineFiles } from "./offline-build.ts";
+import { offlineFiles, TRIAL_DIR } from "./offline-build.ts";
 
 export const PAGES_BRANCH = "gh-pages";
-export const TRIAL_DIR = "preview";
 export const SITE = "https://yu-cha.github.io/nekopatch/";
 
 /** 送ってから反映されるまで待つ時間と、確かめる間隔 */
@@ -119,25 +118,46 @@ export async function publishedProblems(
   return results.filter((problem) => problem !== null);
 }
 
+export interface PublishPorts {
+  readonly download: Download;
+  now(): number;
+  sleep(ms: number): Promise<unknown>;
+}
+
 /** 反映を待って確かめる。時間内にそろわなければ、違うファイルを返す */
-async function waitForPublish(dist: string, site: string): Promise<string[]> {
-  const sw: Expected = {
-    path: "sw.js",
-    integrity: integrityOf(readFileSync(join(dist, "sw.js"))),
-  };
-  const files = offlineFiles(dist);
-  const download: Download = async (url) => {
-    const response = await fetch(url, { cache: "no-cache" });
-    return { status: response.status, body: new Uint8Array(await response.arrayBuffer()) };
-  };
-  const end = Date.now() + PUBLISH_WAIT_MS;
+export async function waitForPublish(
+  site: string,
+  sw: Expected,
+  files: readonly Expected[],
+  { download, now, sleep }: PublishPorts,
+): Promise<string[]> {
+  const end = now() + PUBLISH_WAIT_MS;
   for (;;) {
     // 反映されるまでは sw.js だけを見る（ファイルは 100 個ほどある）
     let problems = await publishedProblems(site, [sw], download);
     if (problems.length === 0) problems = await publishedProblems(site, files, download);
-    if (problems.length === 0 || Date.now() > end) return problems;
+    if (problems.length === 0 || now() >= end) return problems;
     await sleep(PUBLISH_CHECK_MS);
   }
+}
+
+/** 公開された場所を、dist/ と比べる。違えば、終わりの値を失敗にする */
+async function checkPublished(dist: string, site: string): Promise<void> {
+  console.log(site);
+  console.log("反映を待って、公開されたファイルがそろっているかを確かめます（最大 10 分）");
+  const sw = { path: "sw.js", integrity: integrityOf(readFileSync(join(dist, "sw.js"))) };
+  const problems = await waitForPublish(site, sw, offlineFiles(dist), {
+    download: async (url) => {
+      const response = await fetch(url, { cache: "no-cache" });
+      return { status: response.status, body: new Uint8Array(await response.arrayBuffer()) };
+    },
+    now: Date.now,
+    sleep,
+  });
+  if (problems.length > 0) {
+    console.error(`公開されたファイルが、配信したものと違います:\n${problems.join("\n")}`);
+    process.exitCode = 1;
+  } else console.log("公開されたファイルは、すべて配信したものと同じです");
 }
 
 async function main(): Promise<void> {
@@ -155,6 +175,7 @@ async function main(): Promise<void> {
   const scratch = mkdtempSync(join(tmpdir(), "nekopatch-deploy-"));
   try {
     const dist = build(git, commit, mode, scratch);
+    const site = mode === "main" ? SITE : `${SITE}${TRIAL_DIR}/`;
     const distTree = treeFromDir(git, dist, scratch);
     const tree =
       mode === "main"
@@ -162,6 +183,8 @@ async function main(): Promise<void> {
         : replaceDir(git, `${remotePages}^{tree}`, TRIAL_DIR, distTree, scratch);
     if (tree === git(["rev-parse", `${remotePages}^{tree}`])) {
       console.log("配信の中身は変わりません。送りませんでした");
+      // 前の配信のあとの確かめが失敗していることがあるので、確かめだけはする
+      await checkPublished(dist, site);
       return;
     }
     const what = mode === "main" ? "本物" : `確かめ用（${TRIAL_DIR}/）`;
@@ -170,7 +193,7 @@ async function main(): Promise<void> {
       "",
       `${mode === "main" ? "origin/main" : "作業ブランチ"} の ${commit} をビルドしたもの（scripts/deploy.ts ${mode}）。`,
       "",
-      "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
+      "Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>",
     ].join("\n");
     const pagesCommit = git(["commit-tree", tree, "-p", parent, "-F", "-"], {
       input: Buffer.from(message),
@@ -183,14 +206,7 @@ async function main(): Promise<void> {
     console.log(
       `${what}を ${PAGES_BRANCH} に送りました（${pagesCommit.slice(0, 7)}）。数分で反映されます`,
     );
-    const site = mode === "main" ? SITE : `${SITE}${TRIAL_DIR}/`;
-    console.log(site);
-    console.log("反映を待って、公開されたファイルがそろっているかを確かめます（最大 10 分）");
-    const problems = await waitForPublish(dist, site);
-    if (problems.length > 0) {
-      console.error(`公開されたファイルが、配信したものと違います:\n${problems.join("\n")}`);
-      process.exitCode = 1;
-    } else console.log("公開されたファイルは、すべて配信したものと同じです");
+    await checkPublished(dist, site);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
