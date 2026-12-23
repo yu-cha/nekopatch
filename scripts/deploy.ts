@@ -8,12 +8,20 @@
 // 作業ツリーには触れない。ソースは git archive で一時的な場所に取り出し、そこでビルドする。
 // gh-pages の木は、一時的な索引（GIT_INDEX_FILE）で組み立てる。
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { offlineFiles } from "./offline-build.ts";
 
 export const PAGES_BRANCH = "gh-pages";
 export const TRIAL_DIR = "preview";
+export const SITE = "https://yu-cha.github.io/nekopatch/";
+
+/** 送ってから反映されるまで待つ時間と、確かめる間隔 */
+const PUBLISH_WAIT_MS = 10 * 60_000;
+const PUBLISH_CHECK_MS = 10_000;
 
 export type Git = (args: string[], options?: { index?: string; input?: Buffer }) => string;
 
@@ -80,7 +88,59 @@ function build(git: Git, commit: string, mode: "main" | "trial", scratch: string
   return join(src, "dist");
 }
 
-function main(): void {
+export type Download = (url: string) => Promise<{ status: number; body: Uint8Array }>;
+/** 配信したはずのファイル。path は site からの場所（ページは "./"） */
+export type Expected = { path: string; integrity: string };
+
+const integrityOf = (body: Uint8Array) =>
+  `sha256-${createHash("sha256").update(body).digest("base64")}`;
+
+/**
+ * 公開された場所から取り、配信したものと違うファイルを返す。
+ * 1 つでも違うと、スマホの取り置き（offline）は失敗し、通信なしで古い版が開き続ける。
+ * 通信があれば遊べて誰も気づかないので、ここで確かめる（変更提案 add-offline の設計レビュー 7）
+ */
+export async function publishedProblems(
+  site: string,
+  expected: readonly Expected[],
+  download: Download,
+): Promise<string[]> {
+  const results = await Promise.all(
+    expected.map(async ({ path, integrity }) => {
+      const url = new URL(path, site).href;
+      // 通信が一時的に切れても、配信は済んでいるので、例外で止めずに「違う」として扱う（次の確かめでやり直す）
+      const answer = await download(url).catch((error: unknown) => String(error));
+      if (typeof answer === "string") return `${url}: ${answer}`;
+      const { status, body } = answer;
+      if (status !== 200) return `${url}: ${status}`;
+      return integrityOf(body) === integrity ? null : `${url}: 中身が配信したものと違います`;
+    }),
+  );
+  return results.filter((problem) => problem !== null);
+}
+
+/** 反映を待って確かめる。時間内にそろわなければ、違うファイルを返す */
+async function waitForPublish(dist: string, site: string): Promise<string[]> {
+  const sw: Expected = {
+    path: "sw.js",
+    integrity: integrityOf(readFileSync(join(dist, "sw.js"))),
+  };
+  const files = offlineFiles(dist);
+  const download: Download = async (url) => {
+    const response = await fetch(url, { cache: "no-cache" });
+    return { status: response.status, body: new Uint8Array(await response.arrayBuffer()) };
+  };
+  const end = Date.now() + PUBLISH_WAIT_MS;
+  for (;;) {
+    // 反映されるまでは sw.js だけを見る（ファイルは 100 個ほどある）
+    let problems = await publishedProblems(site, [sw], download);
+    if (problems.length === 0) problems = await publishedProblems(site, files, download);
+    if (problems.length === 0 || Date.now() > end) return problems;
+    await sleep(PUBLISH_CHECK_MS);
+  }
+}
+
+async function main(): Promise<void> {
   const mode = process.argv[2];
   if (mode !== "main" && mode !== "trial")
     throw new Error("使い方: node scripts/deploy.ts main | trial");
@@ -123,14 +183,17 @@ function main(): void {
     console.log(
       `${what}を ${PAGES_BRANCH} に送りました（${pagesCommit.slice(0, 7)}）。数分で反映されます`,
     );
-    console.log(
-      mode === "main"
-        ? "https://yu-cha.github.io/nekopatch/"
-        : `https://yu-cha.github.io/nekopatch/${TRIAL_DIR}/`,
-    );
+    const site = mode === "main" ? SITE : `${SITE}${TRIAL_DIR}/`;
+    console.log(site);
+    console.log("反映を待って、公開されたファイルがそろっているかを確かめます（最大 10 分）");
+    const problems = await waitForPublish(dist, site);
+    if (problems.length > 0) {
+      console.error(`公開されたファイルが、配信したものと違います:\n${problems.join("\n")}`);
+      process.exitCode = 1;
+    } else console.log("公開されたファイルは、すべて配信したものと同じです");
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 }
 
-if (import.meta.main) main();
+if (import.meta.main) await main();

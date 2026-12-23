@@ -88,6 +88,8 @@ function puzzleGenerator(win: Window): (N: number, diff: number) => Promise<Puzz
   let worker: Worker | null = null;
   let reqId = 0;
   try {
+    // 起動のときに 1 回だけ作る。遊んでいる途中で作り直す形にはしない: 新しい版に入れ替わると、
+    // 前の版のこのファイルは配信からも取り置きからも消えていて、読み込めない（変更提案 add-offline の設計）
     worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
     worker.onmessage = (e: MessageEvent<{ id: number; puzzle: Puzzle }>) => {
       const w = waiting.get(e.data.id);

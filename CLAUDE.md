@@ -28,12 +28,23 @@
   - 実行するのは、依存を入れた worktree の中（`wt start nekopatch chore/deploy-<名前>` のあと `nix develop -c npm ci`。終わったら `wt drop`）。送る前のフックが、実行した場所で `just check` を動かすため。メインの作業ツリーには `node_modules` が無く、2026-10-25 に検査が止まって送れなかった。
 - ナンに確かめてもらう版は、worktree で `nix develop -c just deploy-trial` を実行して置く（https://yu-cha.github.io/nekopatch/preview/ ）。ナンのスマホは VM（192.168.56.10）に届かないので、`just preview` では確かめてもらえない。
 - 戻すときは、`gh-pages` を 1 つ前のコミットに戻して送る。
+- 送ったあと、反映を待って、公開されたファイルが配信したものと同じかを自動で確かめる（最大 10 分）。「違います」と出たら、通信なしの取り置きが失敗し続けるので、必ず原因を直して配信し直す。
+
+## 通信なしで開く仕組み（判断 fa92）
+
+- `sw.js`（Service Worker。`src/ui/web/offline/`）が、版ごとの取り置き（Cache Storage）を持つ。ページは先にサーバーに聞き、通信できない・500 番台・3 秒返事が無いときだけ取り置きを出す。
+- 取っておく一覧は、ビルドが `dist/` から作る（`scripts/offline-build.ts`）。ファイルや画面の文を足しても、書き足すものは無い。
+- 取り置きの名前は、本物 `nekopatch-main-`、確かめ用 `nekopatch-preview-` で始める。同じ住所のボールソートは `ballsort-`。ほかの前置きのものに触らない。
+- `src/ui/web/offline/`、`scripts/offline-build.ts`、`vite.config.ts` に触ったとき、Vite を上げたときは、`nix develop -c just check-offline`（VM の Chromium で、通信を切る・版を替えるまで確かめる。1〜2 分）を動かす。
+- やめるときは、`sw.js` を消すだけではスマホに残る。自分の取り置きを消して登録を外す `sw.js` を配信し、`main.ts` の登録も外す。
+- 文字の形は `@fontsource` の部品を同梱する（SIL OFL 1.1。使用条件の文は `licenses/` に出る）。Google Fonts からは読まない。
 
 ## 保存データ（判断 ff86、490d、c995、73b0）
 
 - 保存のキーは `nekopatch-` で始める（`yu-cha.github.io` の下のページは、ブラウザの保存領域を共有する）。
 - 本物のキー `nekopatch-v1`（遊びかけの盤面、設定、「クリア ○ 問」）と `nekopatch-history-v1`（クリアの記録）は、名前も形も変えない。ナンの何年分の記録がそこにある。形を変えるときは、古い形を読む処理とテストを先に作る。
   - 例外: `nekopatch-v1` には、前の版が読み飛ばしても困らない欄だけを足してよい。今あるのは `autoXUsed`（その問題で「自動×」を使ったか。使ったときだけ書く。判断 c995）と `received`（送られてきたリンクから始めた問題の、送った人のタイム・ヒント・自動×。そのときだけ書く。判断 73b0）。
+- 新しい版で遊んだあとに、前の版が開くことがある（新しい版の取り置きが済む前に、通信なしで開いたとき。判断 fa92）。欄を足すだけなら困らないが、値の範囲を広げる変更（盤面の大きさや難しさを増やす。保留中の 11×11 など）では、前の版がその記録を読めないものとして一覧から外す。先に「読めて、外さない」版を配信し、ナンのスマホの取り置きが入れ替わってから、新しい値を書く版を出す。
 - 遊んだ盤面の形は、別のキー `nekopatch-boards-v1`（記録の鍵 `at|n|d|t|h` → 盤面の符号）に置く（判断 490d）。記録に欄を足すと、今の版のタブや戻した版が保存し直すときに消えるため。記録に情報を足すときも、同じく別のキーにする。
 - 記録の備考（ひと言 `memo`、「難」の印 `hard`）と「自動×」の印（`autoX`）は、別のキー `nekopatch-notes-v1`（記録の鍵 → `{memo, hard, autoX}`）に置く（判断 c995）。ナンが書いた文は、画面に出すとき HTML の文字列に混ぜず、`textContent` か `value` で入れる。
 - もらった盤面の印（送ってくれた人のタイム `senderTime`、ヒント `senderHints`、自動× `senderAutoX`）は、別のキー `nekopatch-received-v1`（記録の鍵 → `{senderTime, senderHints, senderAutoX}`。タイムの無いリンクなら `{}`）に置く（判断 73b0）。

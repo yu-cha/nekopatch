@@ -1,0 +1,10 @@
+{
+  "//": "Service Worker（src/ui/web/offline/sw.ts）の型検査。画面（DOM）の型ではなく、Service Worker の型を使う",
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "WebWorker"],
+    "types": []
+  },
+  "include": ["src/ui/web/offline/sw.ts"],
+  "exclude": []
+}

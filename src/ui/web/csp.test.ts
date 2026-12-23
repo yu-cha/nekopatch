@@ -23,10 +23,10 @@ describe("ページの決まり（CSP）", () => {
     expect(d.get("script-src")).toEqual(["'self'"]);
   });
 
-  it("文字の形（Google Fonts）と、問題作りの Worker だけを、外のものとして許す", () => {
+  it("見た目、文字の形、問題作りの Worker と取り置きの仕組みは、このサイトのファイルだけを許す", () => {
     const d = csp();
-    expect(d.get("style-src")).toEqual(["'self'", "https://fonts.googleapis.com"]);
-    expect(d.get("font-src")).toEqual(["https://fonts.gstatic.com"]);
+    expect(d.get("style-src")).toEqual(["'self'"]);
+    expect(d.get("font-src")).toEqual(["'self'"]);
     expect(d.get("worker-src")).toEqual(["'self'"]);
   });
 

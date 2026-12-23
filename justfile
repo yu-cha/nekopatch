@@ -19,10 +19,11 @@ fmt-check:
 lint:
     npx biome check .
 
-# 型検査（全体と、DOM・Node.js の型を外したロジックだけ）
+# 型検査（全体、DOM・Node.js の型を外したロジックだけ、Service Worker）
 typecheck:
     npx tsc --noEmit
     npx tsc --noEmit -p tsconfig.core.json
+    npx tsc --noEmit -p tsconfig.sw.json
 
 # 依存の向きの検査（ロジックは UI に依存しない、など）
 deps:
@@ -49,6 +50,11 @@ build:
 # 開発用サーバー（vite dev）は、CSP を入れたページでは動かないので使わない（~/git/knowledge/howto/new-ts-web-app.md）
 preview: build
     npx vite preview --host 0.0.0.0 --port 4173 --strictPort
+
+# 通信なしで開けることを、本物のブラウザ（Chromium）で確かめる。1〜2 分かかるので check には入れない。
+# src/ui/web/offline/、scripts/offline-build.ts、vite.config.ts に触ったとき、Vite を上げたときに動かす
+check-offline:
+    CHROMIUM="${CHROMIUM:-$(nix build --no-link --print-out-paths nixpkgs#chromium)/bin/chromium}" node scripts/offline-check.ts
 
 # 本物を配信する。origin/main をビルドして gh-pages の最上位に置く（main に取り込んだ後に実行する。確かめ用の preview/ は消える）
 deploy:

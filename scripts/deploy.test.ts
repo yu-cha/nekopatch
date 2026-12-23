@@ -1,8 +1,16 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type Git, gitIn, replaceDir, TRIAL_DIR, treeFromDir } from "./deploy.ts";
+import {
+  type Git,
+  gitIn,
+  publishedProblems,
+  replaceDir,
+  TRIAL_DIR,
+  treeFromDir,
+} from "./deploy.ts";
 
 let dir: string;
 let git: Git;
@@ -62,6 +70,39 @@ describe("配信の木", () => {
       "preview/assets/index-2.js": "js2",
       "preview/index.html": "確かめ用",
     });
+  });
+});
+
+describe("配信のあとの確かめ", () => {
+  const site = "https://example.test/nekopatch/";
+  const integrity = (body: string) =>
+    `sha256-${createHash("sha256").update(body).digest("base64")}`;
+  const expected = [
+    { path: "./", integrity: integrity("新しいページ") },
+    { path: "assets/a.js", integrity: integrity("プログラム") },
+  ];
+  const published = (files: Record<string, string>) => async (url: string) => {
+    const body = files[url];
+    return { status: body === undefined ? 404 : 200, body: Buffer.from(body ?? "ありません") };
+  };
+
+  it("公開されたファイルが、配信したものと同じなら、問題なし", async () => {
+    const files = { [site]: "新しいページ", [`${site}assets/a.js`]: "プログラム" };
+    expect(await publishedProblems(site, expected, published(files))).toEqual([]);
+  });
+
+  it("無いファイルと、中身が古いファイルを知らせる", async () => {
+    expect(await publishedProblems(site, expected, published({ [site]: "古いページ" }))).toEqual([
+      `${site}: 中身が配信したものと違います`,
+      `${site}assets/a.js: 404`,
+    ]);
+  });
+
+  it("通信が切れても、例外にせずに知らせる", async () => {
+    const cut = () => Promise.reject(new TypeError("fetch failed"));
+    expect(await publishedProblems(site, expected.slice(0, 1), cut)).toEqual([
+      `${site}: TypeError: fetch failed`,
+    ]);
   });
 });
 
