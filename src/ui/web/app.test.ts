@@ -20,15 +20,16 @@ import {
   CLEAR_CONFIRM_MESSAGE,
   IMPORT_MESSAGES,
   PLAY_MESSAGES,
+  restoredMessage,
   SHARE_MESSAGES,
   SHARED_MESSAGES,
-  startApp,
   WIN_SAVED_MESSAGES,
 } from "./app.ts";
+import { launch } from "./launch.ts";
 import { persistMessage } from "./persistence.ts";
 import { MAIN_KEYS, SaveStore, TRIAL_KEYS, trialStorage } from "./save-store.ts";
 import type { ShareResult } from "./share.ts";
-import { MemoryStorage, seededRandom } from "./test-support.ts";
+import { MemoryChangeLog, MemoryStorage, seededRandom } from "./test-support.ts";
 
 const html = readFileSync(join(import.meta.dirname, "../../../index.html"), "utf8");
 const body = html.match(/<body>([\s\S]*)<\/body>/)?.[1] ?? "";
@@ -54,6 +55,7 @@ function fixedPuzzle(N: number, diff: number, k = 0): Puzzle {
 interface Harness {
   readonly app: App;
   readonly kv: MemoryStorage;
+  readonly log: MemoryChangeLog;
   readonly downloads: { fileName: string; text: string }[];
   readonly persistCalls: () => number;
   readonly clock: { now: number };
@@ -69,6 +71,10 @@ interface Harness {
 
 interface Options {
   readonly kv?: MemoryStorage;
+  /** 控えの置き場所（既定は空） */
+  readonly log?: MemoryChangeLog;
+  /** はじめに出す問題の番号（既定は 0）。開き直したときに、前と違う問題を出すため */
+  readonly puzzleFrom?: number;
   readonly trial?: boolean;
   /** ブラウザの確かめの窓で OK を押すか（既定は OK） */
   readonly confirmAnswer?: boolean;
@@ -76,6 +82,8 @@ interface Options {
   readonly persist?: { readonly persisted: boolean; readonly grant: boolean } | "none";
   /** 開いたときのアドレスの # の後ろ（送られてきた盤面のリンク）。無ければリンクでない */
   readonly link?: string;
+  /** 開いた日時（既定は TODAY） */
+  readonly at?: number;
   /** 共有の画面に渡したときの結果（既定は shared） */
   readonly shareResult?: ShareResult;
 }
@@ -85,10 +93,13 @@ const PAGE = "https://yu-cha.github.io/nekopatch/";
 const TRIAL_PAGE = "https://yu-cha.github.io/nekopatch/preview/";
 
 const running: App[] = [];
+/** 控えの名前に使う番号。開き直しても重ならない */
+let ids = 0;
 
 async function start(options: Options = {}): Promise<Harness> {
   const kv = options.kv ?? new MemoryStorage();
-  const clock = { now: TODAY };
+  const log = options.log ?? new MemoryChangeLog();
+  const clock = { now: options.at ?? TODAY };
   const now = () => clock.now;
   const downloads: { fileName: string; text: string }[] = [];
   let calls = 0;
@@ -100,11 +111,13 @@ async function start(options: Options = {}): Promise<Harness> {
   let link: string | null = options.link ?? null;
   let linkListener = () => {};
   // 問題を作るたびに別の盤面にする（同じ盤面ばかりだと、もう一度遊んだ記録になる）
-  let made = 0;
+  let made = options.puzzleFrom ?? 0;
   const env: AppEnv = {
     store: options.trial
       ? new SaveStore(trialStorage(kv), TRIAL_KEYS, now)
       : new SaveStore(kv, MAIN_KEYS, now),
+    changeLog: log,
+    newId: () => `test-${++ids}`,
     trial: options.trial ?? false,
     generate: async (N, diff) => fixedPuzzle(N, diff, made++),
     persistApi:
@@ -143,12 +156,13 @@ async function start(options: Options = {}): Promise<Harness> {
       return options.shareResult ?? "shared";
     },
   };
-  const app = startApp(document, env);
+  const app = await launch(document, env);
   running.push(app);
   await app.whenIdle();
   return {
     app,
     kv,
+    log,
     downloads,
     persistCalls: () => calls,
     clock,
@@ -583,6 +597,7 @@ describe("確かめ用のページ", () => {
       TRIAL_KEYS.boards,
       TRIAL_KEYS.notes,
       TRIAL_KEYS.received,
+      TRIAL_KEYS.ledger,
     ]);
     expect(() => trialStorage(kv).setItem(MAIN_KEYS.history, "[]")).toThrow();
   });
@@ -2886,5 +2901,403 @@ describe("難しさの名前は、簡単・普通・難しい", () => {
   it("送られてきた盤面の案内の難しさも、普通と出る", async () => {
     await start({ link: linkOf(PA) });
     expect(text("sharedBoard")).toBe(`8×8・普通　${idOf(PA)}`);
+  });
+});
+
+// ---------- 急に終わっても、最後のクリアの記録を失わない（keep-last-clear、判断 9fba） ----------
+
+/** 保存の写し。あとでこれを使って開くと、写したときまで「巻き戻った」ことになる */
+function snapshot(kv: MemoryStorage): MemoryStorage {
+  return new MemoryStorage(Object.fromEntries(kv.items));
+}
+/** 急に終わって（または閉じて）、kv の保存で開き直す。控えは、急に終わっても残る。前と違う問題が出る */
+async function reopen(h: Harness, kv: MemoryStorage, options: Options = {}): Promise<Harness> {
+  await h.app.whenIdle();
+  for (const app of running.splice(0)) app.stop();
+  resetPage();
+  return start({ kv, log: h.log, puzzleFrom: 50, at: h.clock.now + 60000, ...options });
+}
+/** 控えを使えないまま開き直し、run をして、控えを使えるようにして、もう一度開き直す */
+async function whileUnavailable(
+  h: Harness,
+  kv: MemoryStorage,
+  run: (h: Harness) => void | Promise<void>,
+): Promise<Harness> {
+  h.log.available = false;
+  const during = await reopen(h, kv);
+  await run(during);
+  await during.app.whenIdle();
+  h.log.available = true;
+  return reopen(during, during.kv, { puzzleFrom: 70 });
+}
+function eraseAll(): void {
+  if ($("recPanel").hidden) click("recBtn");
+  click("recClear");
+  click("recClearYes");
+}
+function exported(h: Harness): string {
+  click("recExport");
+  const file = h.downloads.at(-1);
+  if (file === undefined) throw new Error("書き出していません");
+  return file.text;
+}
+/** 盤面を途中まで進め、その時点の保存の写しを返す */
+function halfway(h: Harness): MemoryStorage {
+  placeOneCatWithHints();
+  return snapshot(h.kv);
+}
+const last = <T>(all: readonly T[]): T => {
+  const x = all.at(-1);
+  if (x === undefined) throw new Error("空です");
+  return x;
+};
+
+describe("急に終わっても、最後のクリアの記録を失わない", () => {
+  it("クリアの直後に保存が巻き戻っても、次に開くと記録が戻る", async () => {
+    const h = await start({ kv: threeRecords() });
+    setAutoX(true);
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    const rec = last(storedRecords(h.kv));
+    const code = storedBoards(h.kv)[recordKey(rec)];
+
+    const { kv } = await reopen(h, before);
+    expect(storedRecords(kv)).toEqual([A, A2, B, rec]);
+    expect(text("solved")).toBe("813");
+    expect(code).toBeDefined();
+    expect(storedBoards(kv)[recordKey(rec)]).toBe(code);
+    expect(storedNotes(kv)[recordKey(rec)]).toEqual({ autoX: true });
+  });
+
+  it("続けてクリアした 2 問が巻き戻っても、2 件とも戻る", async () => {
+    const h = await start({ kv: threeRecords() });
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    click("winNext");
+    await h.app.whenIdle();
+    solveTaking(h, 70000);
+    const all = storedRecords(h.kv);
+    expect(all).toHaveLength(5);
+
+    const { kv } = await reopen(h, before);
+    expect(storedRecords(kv)).toEqual(all);
+    expect(text("solved")).toBe("814");
+    expect(parseSavedGame(kv.getItem(MAIN_KEYS.game)).game?.solvedCount).toBe(814);
+  });
+
+  it("もらった盤面の記録が巻き戻っても、送った人のタイムも戻る", async () => {
+    const h = await start({ link: linkOf(PA) });
+    playShared();
+    const before = snapshot(h.kv);
+    solveByHand(h, PA, 60000);
+    const rec = last(storedRecords(h.kv));
+
+    const { kv } = await reopen(h, before);
+    expect(storedRecords(kv)).toEqual([rec]);
+    expect(storedReceived(kv)).toEqual({
+      [recordKey(rec)]: { senderTime: 205000, senderHints: 0 },
+    });
+  });
+
+  it("記録が戻った盤面は、途中からでなく新しい問題で始まる", async () => {
+    const h = await start();
+    choose("size", "6");
+    await h.app.whenIdle();
+    const regions = boardRegions();
+    const before = halfway(h);
+    solveTaking(h, 65000);
+
+    await reopen(h, before);
+    expect($("win").hidden).toBe(true);
+    expect(boardRegions()).toHaveLength(36);
+    expect(boardRegions()).not.toEqual(regions);
+    expect(boardMarks().every((m) => m === "")).toBe(true);
+    expect(text("hintCount")).toBe("0");
+    expect(($("size") as HTMLSelectElement).value).toBe("6");
+    expect(($("diff") as HTMLSelectElement).value).toBe("2");
+  });
+
+  it("クリアしていない遊びかけの盤面は、記録が戻っても続きから遊べる", async () => {
+    const h = await start();
+    const other = halfway(h);
+    const regions = boardRegions();
+    const marks = boardMarks();
+    click("newBtn");
+    await h.app.whenIdle();
+    solveTaking(h, 65000);
+    const rec = last(storedRecords(h.kv));
+
+    const { kv } = await reopen(h, other);
+    expect(storedRecords(kv)).toEqual([rec]);
+    expect(boardRegions()).toEqual(regions);
+    expect(boardMarks()).toEqual(marks);
+    expect(text("solved")).toBe("1");
+  });
+
+  it("クリアのあとに書いた備考も戻る", async () => {
+    const h = await start();
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    click("winHard");
+    typeInto($("winMemo"), "左下で迷った", false);
+    click("winSave");
+    const rec = last(storedRecords(h.kv));
+
+    const { kv } = await reopen(h, before);
+    expect(storedNotes(kv)).toEqual({ [recordKey(rec)]: { memo: "左下で迷った", hard: true } });
+  });
+
+  it("前からある記録の備考の書き直しも戻る", async () => {
+    const h = await start({ kv: withNotes([A, B], [[A, { memo: "前の文" }]]) });
+    const before = snapshot(h.kv);
+    click("recBtn");
+    clickNote(A);
+    typeInto(editor(), "新しい文");
+
+    await reopen(h, before);
+    click("recBtn");
+    expect(remarkOf(A)).toBe("新しい文");
+  });
+
+  it("戻した記録の件数を知らせる", async () => {
+    const h = await start();
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    click("winNext");
+    await h.app.whenIdle();
+    solveTaking(h, 70000);
+
+    await reopen(h, before);
+    expect($("restoredNote").hidden).toBe(false);
+    expect(text("restoredNote")).toBe("閉じる前のクリアの記録を 2 件、戻しました。");
+    expect(text("restoredNote")).toBe(restoredMessage(2));
+  });
+
+  it("巻き戻っていなければ、記録を変えず、何も知らせない", async () => {
+    const h = await start({ kv: threeRecords() });
+    solveTaking(h, 65000);
+    const history = h.kv.getItem(MAIN_KEYS.history);
+
+    const { kv } = await reopen(h, snapshot(h.kv));
+    expect(kv.getItem(MAIN_KEYS.history)).toBe(history);
+    expect(text("solved")).toBe("813");
+    expect($("restoredNote").hidden).toBe(true);
+  });
+
+  it("戻した直後にもう一度巻き戻っても、記録は 1 件だけ戻る", async () => {
+    const h = await start({ kv: threeRecords() });
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    const all = storedRecords(h.kv);
+
+    const second = await reopen(h, snapshot(before));
+    expect(storedRecords(second.kv)).toEqual(all);
+    const third = await reopen(second, snapshot(before));
+    expect(storedRecords(third.kv)).toEqual(all);
+    expect(text("solved")).toBe("813");
+  });
+
+  it("記録が戻る前に同じ盤面をもう一度クリアしても、2 回目と数える", async () => {
+    const h = await start({ kv: threeRecords() });
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    const first = last(storedRecords(h.kv));
+
+    const { kv } = await whileUnavailable(h, before, (during) => {
+      expect(storedRecords(during.kv)).toHaveLength(3);
+      solveTaking(during, 50000);
+    });
+    const all = storedRecords(kv);
+    expect(all).toHaveLength(5);
+    expect(all[3]).toEqual(first);
+    expect(text("solved")).toBe("813");
+    click("recBtn");
+    expect(listRows()[0]?.[2]).toContain("2回目");
+    expect(listRows()[1]?.[2]).not.toContain("回目");
+    expect(listIds()[0]).toBe(listIds()[1]);
+  });
+
+  it("8 日ぶりに開いて戻した記録も、すぐに控えを消さない", async () => {
+    const h = await start();
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    const rec = last(storedRecords(h.kv));
+
+    const later = h.clock.now + 8 * 24 * 60 * 60 * 1000;
+    const second = await reopen(h, snapshot(before), { at: later });
+    const third = await reopen(second, second.kv, { at: later + 60000 });
+    const fourth = await reopen(third, snapshot(before), { at: later + 120000 });
+    expect(storedRecords(fourth.kv)).toEqual([rec]);
+  });
+});
+
+describe("控えから、消した記録を戻さない", () => {
+  it("記録を全部消したあとに開いても、消した記録は戻らない", async () => {
+    const h = await start({ kv: threeRecords() });
+    solveTaking(h, 65000);
+    typeInto($("winMemo"), "ひみつの文");
+    eraseAll();
+    await h.app.whenIdle();
+    const { kv } = await reopen(h, snapshot(h.kv));
+    expect(storedRecords(kv)).toEqual([]);
+    expect(h.log.items).toHaveLength(1);
+    expect(JSON.stringify(h.log.items)).not.toContain("ひみつの文");
+    expect(kv.getItem(MAIN_KEYS.ledger)).not.toContain("ひみつの文");
+  });
+
+  it("記録を全部消した直後に保存が巻き戻っても、消した記録は戻らない", async () => {
+    const h = await start({ kv: withNotes([A, A2, B], [[A, { memo: "前の文" }]]) });
+    const before = snapshot(h.kv);
+    eraseAll();
+    solveTaking(h, 65000);
+    const rec = last(storedRecords(h.kv));
+
+    const { kv } = await reopen(h, before);
+    expect(storedRecords(kv)).toEqual([rec]);
+    expect(storedNotes(kv)).toEqual({});
+  });
+
+  it("全部消してから読み込んだ記録は、保存が巻き戻っても残る", async () => {
+    const h = await start({ kv: threeRecords() });
+    const before = snapshot(h.kv);
+    const file = exported(h);
+    eraseAll();
+    await importFile(h, file);
+
+    const { kv } = await reopen(h, before);
+    expect(storedRecords(kv)).toEqual([A, A2, B]);
+    expect(text("solved")).toBe("812");
+  });
+
+  it("控えを知らない前の版で全部消した記録は、戻らない", async () => {
+    const h = await start();
+    solveTaking(h, 65000);
+    await h.app.whenIdle();
+    const kv = snapshot(h.kv);
+    // 前の版は、控えにも帳面にも触らない
+    for (const key of [MAIN_KEYS.boards, MAIN_KEYS.notes, MAIN_KEYS.received])
+      kv.setItem(key, "{}");
+    kv.setItem(MAIN_KEYS.history, "[]");
+
+    await reopen(h, kv);
+    expect(storedRecords(kv)).toEqual([]);
+    expect($("restoredNote").hidden).toBe(true);
+  });
+});
+
+describe("控えに書けなかった変化を、古い控えで打ち消さない", () => {
+  it("控えが使えない回に全部消した記録は、あとで控えが使えても戻らない", async () => {
+    const h = await start();
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    const { kv, log } = await whileUnavailable(h, before, () => eraseAll());
+    expect(storedRecords(kv)).toEqual([]);
+    // 捨てられなかった、消す前の控えも捨てる
+    expect(log.items).toHaveLength(1);
+  });
+
+  it("控えが使えない回に読み込んだ記録は、前の全部消すのやり直しで消えない", async () => {
+    const h = await start({ kv: threeRecords() });
+    const before = snapshot(h.kv);
+    const file = JSON.stringify({
+      format: "nekopatch-records",
+      version: 1,
+      solvedCount: 1,
+      records: [C],
+    });
+    eraseAll();
+    const { kv } = await whileUnavailable(h, before, async (during) => {
+      expect(storedRecords(during.kv)).toHaveLength(3);
+      await importFile(during, file);
+    });
+    expect(storedRecords(kv)).toEqual([C]);
+  });
+
+  it("控えが使えない回に書いた備考は、古い備考に戻らない", async () => {
+    const h = await start({ kv: withNotes([A], []) });
+    const before = snapshot(h.kv);
+    const write = (memo: string) => {
+      click("recBtn");
+      clickNote(A);
+      typeInto(editor(), memo);
+    };
+    write("前の文");
+    const { kv } = await whileUnavailable(h, before, () => write("新しい文"));
+    expect(storedNotes(kv)).toEqual({ [recordKey(A)]: { memo: "新しい文" } });
+  });
+
+  it("読み込みを保存できなかったら、あとで勝手に増えない", async () => {
+    const h = await start({ kv: threeRecords() });
+    const file = JSON.stringify({
+      format: "nekopatch-records",
+      version: 1,
+      solvedCount: 1,
+      records: [C],
+    });
+    h.kv.failWrites = true;
+    await importFile(h, file);
+    expect(text("recImportMsg")).toBe(IMPORT_MESSAGES.saveFailed);
+    h.kv.failWrites = false;
+
+    const { kv } = await reopen(h, h.kv);
+    expect(storedRecords(kv)).toEqual([A, A2, B]);
+  });
+});
+
+describe("控えが使えなくても、今までどおり遊べる", () => {
+  it("控えの置き場所が使えなくても、遊べて記録が残る", async () => {
+    const log = new MemoryChangeLog();
+    log.available = false;
+    const h = await start({ kv: threeRecords(), log });
+    solveTaking(h, 65000);
+    await h.app.whenIdle();
+    expect(storedRecords(h.kv)).toHaveLength(4);
+    expect($("recSaveError").hidden).toBe(true);
+  });
+
+  it("読めない控えがあっても、読める控えは使う", async () => {
+    const h = await start();
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    await h.app.whenIdle();
+    const broken = { id: "x", at: 1, kind: "clear", text: "{" };
+    h.log.items = [{ order: 0, value: broken }, ...h.log.items];
+
+    const { kv, log } = await reopen(h, before);
+    expect(storedRecords(kv)).toHaveLength(1);
+    // 読めない控えは消さない
+    expect(log.items[0]?.value).toEqual(broken);
+  });
+
+  it("控えから戻す途中で失敗しても、ゲームが始まる", async () => {
+    const log = new MemoryChangeLog();
+    log.readAll = () => {
+      throw new Error("思いがけない失敗");
+    };
+    await start({ kv: threeRecords(), log });
+    expect(boardRegions()).toHaveLength(64);
+    click("recBtn");
+    expect(document.querySelectorAll(LIST_ROWS)).toHaveLength(3);
+  });
+
+  it("保存がいっぱいで書けなかったクリアは、書けるようになったら戻る", async () => {
+    const h = await start({ kv: threeRecords() });
+    h.kv.failWrites = true;
+    solveTaking(h, 65000);
+    await h.app.whenIdle();
+    h.kv.failWrites = false;
+    const { kv } = await reopen(h, h.kv);
+    expect(storedRecords(kv)).toHaveLength(4);
+    expect(text("solved")).toBe("813");
+  });
+
+  it("確かめ用のページにだけ、控えの速さを出す", async () => {
+    const h = await start({ trial: true });
+    expect($("trialTimes").hidden).toBe(false);
+    solveTaking(h, 65000);
+    await h.app.whenIdle();
+    expect(text("trialTimes")).toBe("控えを読む: 0 ミリ秒、書く: 0 ミリ秒");
+    await reopen(h, new MemoryStorage(), { trial: false });
+    expect($("trialTimes").hidden).toBe(true);
   });
 });

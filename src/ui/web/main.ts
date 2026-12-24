@@ -6,9 +6,9 @@ import "@fontsource/mochiy-pop-one/400.css";
 import "@fontsource/zen-maru-gothic/500.css";
 import "@fontsource/zen-maru-gothic/700.css";
 import "./style.css";
-import { startApp } from "./app.ts";
 import { createBrowserEnv } from "./browser-env.ts";
+import { launch } from "./launch.ts";
 import { registerOffline } from "./offline/register.ts";
 
-startApp(document, createBrowserEnv(window, import.meta.env.MODE === "trial"));
+void launch(document, createBrowserEnv(window, import.meta.env.MODE === "trial"));
 registerOffline(window);

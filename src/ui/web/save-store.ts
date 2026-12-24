@@ -4,12 +4,15 @@
 // 別のキーを使い、本物のキーには書かない（decisions の 2026-10-22 の判断を参照）。
 // 遊んだ盤面の形は、記録とは別のキーに置く。盤面を知らない前の版が記録を保存し直しても、消えないようにするため（判断 490d）。
 // 備考と「自動×」の印も、同じ理由で別のキーに置く（判断 c995）。もらった盤面の印も同じ（判断 73b0）。
+// 控えの帳面（どの変化まで記録に入れ終えたか。判断 9fba）は、記録と一緒に巻き戻るよう、同じ localStorage に置く。
 
 import {
   type Boards,
   type ClearRecord,
   type GameState,
+  type Ledger,
   type Notes,
+  parseLedger,
   parseSavedGame,
   parseStoredBoards,
   parseStoredHistory,
@@ -18,10 +21,13 @@ import {
   type Received,
   type ReceivedBoards,
   type RecordNote,
+  type RecordsData,
+  type SavedData,
   type SavedGame,
   serializeBoards,
   serializeGame,
   serializeHistory,
+  serializeLedger,
   serializeNotes,
   serializeReceived,
 } from "../../core/index.ts";
@@ -43,6 +49,8 @@ export interface StorageKeys {
   readonly notes: string;
   /** もらった盤面の印（記録の鍵 → 送った人のタイムとヒントの回数） */
   readonly received: string;
+  /** 記録の変化の控えの帳面 */
+  readonly ledger: string;
 }
 
 /** 本物のキー（game と history は作り直す前と同じ） */
@@ -52,6 +60,7 @@ export const MAIN_KEYS: StorageKeys = {
   boards: "nekopatch-boards-v1",
   notes: "nekopatch-notes-v1",
   received: "nekopatch-received-v1",
+  ledger: "nekopatch-ledger-v1",
 };
 
 /** 確かめ用のページのキー。すべてこの前置きで始める */
@@ -62,6 +71,7 @@ export const TRIAL_KEYS: StorageKeys = {
   boards: `${TRIAL_PREFIX}boards-v1`,
   notes: `${TRIAL_PREFIX}notes-v1`,
   received: `${TRIAL_PREFIX}received-v1`,
+  ledger: `${TRIAL_PREFIX}ledger-v1`,
 };
 
 /**
@@ -77,6 +87,7 @@ export function trialStorage(storage: KeyValue, prefix: string = TRIAL_PREFIX): 
       storage.setItem(key, value);
     },
   };
+  // 帳面は写さない（本物の控えは読まないので、本物の印は要らない）
   for (const name of ["game", "history", "boards", "notes", "received"] as const) {
     if (guarded.getItem(TRIAL_KEYS[name]) !== null) continue;
     const real = guarded.getItem(MAIN_KEYS[name]);
@@ -92,7 +103,7 @@ export function trialStorage(storage: KeyValue, prefix: string = TRIAL_PREFIX): 
 }
 
 /** 記録と状態の保存。保存に失敗したら false を返す（例外は投げない） */
-export class SaveStore {
+export class SaveStore implements SavedData {
   /** 読めない値を残せなかったキー。上書きすると元の値が失われるので、書かない */
   private readonly locked = new Set<string>();
   /** 読めない値があって、別のキーに残したか */
@@ -178,6 +189,39 @@ export class SaveStore {
 
   saveGame(state: GameState): boolean {
     return this.write(this.keys.game, serializeGame(state));
+  }
+
+  loadAll(): { data: RecordsData; game: SavedGame | null } {
+    const game = this.loadGame();
+    return {
+      data: {
+        solvedCount: game?.solvedCount ?? 0,
+        records: this.loadRecords(),
+        boards: this.loadBoards(),
+        notes: this.loadNotes(),
+        received: this.loadReceived(),
+      },
+      game,
+    };
+  }
+
+  /** 記録を最後に書く。途中で失敗しても、盤面の形や備考が余るだけで害は無い */
+  saveAll(data: RecordsData, game: GameState | null): boolean {
+    return (
+      this.saveBoards(data.boards) &&
+      this.saveNotes(data.notes ?? new Map()) &&
+      this.saveReceived(data.received ?? new Map()) &&
+      this.saveRecords(data.records) &&
+      (game === null || this.saveGame(game))
+    );
+  }
+
+  loadLedger(): Ledger {
+    return parseLedger(this.read(this.keys.ledger));
+  }
+
+  saveLedger(ledger: Ledger): boolean {
+    return this.write(this.keys.ledger, serializeLedger(ledger));
   }
 
   private read(key: string): string | null {

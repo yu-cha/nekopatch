@@ -1,6 +1,7 @@
 // 画面が使うブラウザの機能（app.ts の AppEnv）の本物。
 import { generate, type Puzzle } from "../../core/index.ts";
 import type { AppEnv } from "./app.ts";
+import { indexedDbChangeLog, MAIN_CHANGES, TRIAL_CHANGES } from "./change-log-store.ts";
 import type { PersistApi } from "./persistence.ts";
 import { type KeyValue, MAIN_KEYS, SaveStore, TRIAL_KEYS, trialStorage } from "./save-store.ts";
 import { shareOrCopy, takeLink } from "./share.ts";
@@ -13,6 +14,8 @@ export function createBrowserEnv(win: Window, trial: boolean): AppEnv {
     : new SaveStore(base, MAIN_KEYS, now);
   return {
     store,
+    changeLog: indexedDbChangeLog(indexedDbOf(win), trial ? TRIAL_CHANGES : MAIN_CHANGES),
+    newId: () => `${now().toString(36)}-${Math.random().toString(36).slice(2)}`,
     trial,
     generate: puzzleGenerator(win),
     persistApi: persistApi(win),
@@ -63,6 +66,15 @@ function localStorageOrMemory(win: Window): KeyValue {
         memory.set(key, value);
       },
     };
+  }
+}
+
+/** IndexedDB。設定で止められていると、触るだけで例外になることがある */
+function indexedDbOf(win: Window): IDBFactory | undefined {
+  try {
+    return win.indexedDB ?? undefined;
+  } catch {
+    return undefined;
   }
 }
 

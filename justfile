@@ -56,6 +56,12 @@ preview: build
 check-offline:
     CHROMIUM="${CHROMIUM:-$(nix build --no-link --print-out-paths nixpkgs#chromium)/bin/chromium}" node scripts/offline-check.ts
 
+# クリアの直後に Chrome が急に終わっても記録が残ることを、本物のブラウザ（Chromium）で確かめる。1〜2 分かかるので check には入れない。
+# src/core/change-log.ts、src/ui/web/change-log-store.ts、save-store.ts に触ったときに動かす。
+# ビルドしたフォルダを渡すと、そのビルドで何が残るかを出すだけにする（直す前の版と比べるとき）
+check-crash dist="":
+    CHROMIUM="${CHROMIUM:-$(nix build --no-link --print-out-paths nixpkgs#chromium)/bin/chromium}" node scripts/crash-check.ts {{ dist }}
+
 # 本物を配信する。origin/main をビルドして gh-pages の最上位に置く（main に取り込んだ後に実行する。確かめ用の preview/ は消える）
 deploy:
     node scripts/deploy.ts main

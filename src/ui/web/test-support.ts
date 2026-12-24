@@ -1,5 +1,5 @@
 // 画面のテストの道具。localStorage の代わりと、決まった並びの乱数。
-import type { Random } from "../../core/index.ts";
+import type { ChangeLogStore, Random, StoredChange } from "../../core/index.ts";
 import type { KeyValue } from "./save-store.ts";
 
 /** localStorage の代わり。中身を見たり、書き込みを失敗させたりできる */
@@ -18,6 +18,28 @@ export class MemoryStorage implements KeyValue {
   }
   keysStartingWith(prefix: string): string[] {
     return [...this.items.keys()].filter((k) => k.startsWith(prefix));
+  }
+}
+
+/** 控えの置き場所の代わり。急に終わっても残る。使えない状態にもできる */
+export class MemoryChangeLog implements ChangeLogStore {
+  items: StoredChange[] = [];
+  available = true;
+  private order = 0;
+  async readAll(): Promise<readonly StoredChange[] | null> {
+    return this.available ? structuredClone(this.items) : null;
+  }
+  async update(remove: readonly number[], add: readonly unknown[]): Promise<void> {
+    if (!this.available) throw new Error("控えが使えません");
+    this.items = this.items.filter((c) => !remove.includes(c.order));
+    for (const value of add)
+      this.items.push({ order: ++this.order, value: structuredClone(value) });
+  }
+  async restart(value: unknown): Promise<void> {
+    await this.update(
+      this.items.map((c) => c.order),
+      [value],
+    );
   }
 }
 

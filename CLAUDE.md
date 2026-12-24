@@ -39,7 +39,7 @@
 - やめるときは、`sw.js` を消すだけではスマホに残る。自分の取り置きを消して登録を外す `sw.js` を配信し、`main.ts` の登録も外す。
 - 文字の形は `@fontsource` の部品を同梱する（SIL OFL 1.1。使用条件の文は `licenses/` に出る）。Google Fonts からは読まない。
 
-## 保存データ（判断 ff86、490d、c995、73b0）
+## 保存データ（判断 ff86、490d、c995、73b0、9fba）
 
 - 保存のキーは `nekopatch-` で始める（`yu-cha.github.io` の下のページは、ブラウザの保存領域を共有する）。
 - 本物のキー `nekopatch-v1`（遊びかけの盤面、設定、「クリア ○ 問」）と `nekopatch-history-v1`（クリアの記録）は、名前も形も変えない。ナンの何年分の記録がそこにある。形を変えるときは、古い形を読む処理とテストを先に作る。
@@ -50,6 +50,10 @@
 - 遊んだ盤面の形は、別のキー `nekopatch-boards-v1`（記録の鍵 `at|n|d|t|h` → 盤面の符号）に置く（判断 490d）。記録に欄を足すと、今の版のタブや戻した版が保存し直すときに消えるため。記録に情報を足すときも、同じく別のキーにする。
 - 記録の備考（ひと言 `memo`、「難」の印 `hard`）と「自動×」の印（`autoX`）は、別のキー `nekopatch-notes-v1`（記録の鍵 → `{memo, hard, autoX}`）に置く（判断 c995）。ナンが書いた文は、画面に出すとき HTML の文字列に混ぜず、`textContent` か `value` で入れる。
 - もらった盤面の印（送ってくれた人のタイム `senderTime`、ヒント `senderHints`、自動× `senderAutoX`）は、別のキー `nekopatch-received-v1`（記録の鍵 → `{senderTime, senderHints, senderAutoX}`。タイムの無いリンクなら `{}`）に置く（判断 73b0）。
+- Chrome は localStorage への書き込みをためて、1 分に 1 回ほどしかスマホに書かない。急に終わると、最後の変化がまとめて消える（巻き戻る）。そのため、記録の変化を 1 つずつ、IndexedDB（本物 `nekopatch-changes`、確かめ用 `nekopatch-preview-changes`）にも控える（判断 9fba）。
+  - 記録（履歴、盤面の形、備考、もらった盤面の印、「クリア ○ 問」）を変える操作を足したら、保存のすぐあとに `app.ts` の `logChange` を呼び、要れば `src/core/change-log.ts` の `RecordChange` に種類を足す。忘れると、その変化だけが急に終わったときに消える。
+  - `nekopatch-ledger-v1`（控えの帳面）は、どの控えまで記録に入れ終えたかの印と、控えにまだ書き終わっていない変化。記録と一緒に巻き戻ることに意味があるので、localStorage から動かさない。
+  - `src/core/change-log.ts`、`src/ui/web/change-log-store.ts`、`save-store.ts` に触ったら、`nix develop -c just check-crash`（VM の Chromium を急に終わらせて、記録が残るかを見る。1 分ほど）を動かす。
 - 確かめ用のページは `nekopatch-preview-` で始まるキーだけに書く（`trialStorage` が止める）。
 - 読めない値は `<キー>-unreadable-<日時>` に残してある。ナンから「読めない記録がありました」と言われたら、ナンのスマホの Chrome でその値を書き出してもらう方法を考える。
 

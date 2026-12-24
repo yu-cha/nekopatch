@@ -1,5 +1,18 @@
 // ロジックの公開する入口。UI はここからだけ import する（~/git/knowledge/decisions/2026-10-17-201005-902a-separate-logic-and-ui.md、798a）。
 export { boardId, encodeBoard, restorePuzzle } from "./board.ts";
+export {
+  type ChangeLogStore,
+  ChangeRecorder,
+  clearChange,
+  eraseChange,
+  type Ledger,
+  parseLedger,
+  type RecordChange,
+  restoreChanges,
+  type SavedData,
+  type StoredChange,
+  serializeLedger,
+} from "./change-log.ts";
 export type { Random } from "./grid.ts";
 export {
   changeNote,

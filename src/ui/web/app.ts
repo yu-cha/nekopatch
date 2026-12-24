@@ -5,6 +5,8 @@
 // ナンが書いた備考の文は、HTML の文字列に混ぜず、要素を作ったあとで textContent か value で入れる（判断 c995）。
 // 2026-10-25 に、盤面をほかの人に送る仕組み（「送る」、送られてきた盤面の案内、送ってくれた人との比べ）を足した（判断 73b0）。
 // 2026-10-25 に、記録の一覧の年の見出しと、盤面の欄を押したときの詳しい情報を足し、一覧の行を短くした（「遊」「送」、初回とベストを 1 つの欄に）。
+// 2026-12-25 に、急に終わっても最後のクリアを失わないよう、記録が変わるたびに控えへ知らせるようにした（判断 9fba）。
+// 開くのは launch.ts の launch から（控えから記録を戻したあとで、startApp を呼ぶ）。
 // ブラウザの機能（保存、問題作りの Worker、保存領域の頼み、ファイルの書き出し）は env を通して使い、テストでは偽物に差し替える。
 
 import {
@@ -16,11 +18,15 @@ import {
   boardRows,
   type Category,
   type CellState,
+  type ChangeLogStore,
+  ChangeRecorder,
   type ClearRecord,
   changeNote,
+  clearChange,
   compareWin,
   conflicts,
   encodeBoard,
+  eraseChange,
   exportFileName,
   exportText,
   formatTime as fmt,
@@ -37,6 +43,7 @@ import {
   parseShareFragment,
   REGION_NAMES,
   type Received,
+  type RecordChange,
   type RecordNote,
   recordKey,
   restorePuzzle,
@@ -59,6 +66,10 @@ import type { ShareResult } from "./share.ts";
 
 export interface AppEnv {
   readonly store: SaveStore;
+  /** 記録の変化の控えの置き場所 */
+  readonly changeLog: ChangeLogStore;
+  /** 重ならない文字を作る（控えの名前） */
+  newId(): string;
   /** 確かめ用のページか */
   readonly trial: boolean;
   /** 問題を作る（Worker で作る。ページの動きを止めないため） */
@@ -87,6 +98,17 @@ export interface App {
   /** 時計と、文書全体へのつなぎ（キー操作など）を止める。テスト用 */
   stop(): void;
 }
+
+/** 開いたとき、ゲームを始める前にしたこと（launch.ts） */
+export interface Opening {
+  /** 控えから戻した記録の件数 */
+  readonly restored: number;
+  /** 控えを読むのにかかった時間（ミリ秒）。読めなければ null */
+  readonly readMs: number | null;
+}
+
+/** 控えから記録を戻したときの知らせ */
+export const restoredMessage = (n: number) => `閉じる前のクリアの記録を ${n} 件、戻しました。`;
 
 const DEFAULT_MESSAGE =
   "クリックで ×、もう一度で 猫、もう一度で 空白。<b>なぞると×を一気に</b>付けられます。";
@@ -135,7 +157,7 @@ type ListSort = "new" | BoardSort;
 
 type DragMode = "paint" | "erase" | "pendX" | "pendCat";
 
-export function startApp(doc: Document, env: AppEnv): App {
+export function startApp(doc: Document, env: AppEnv, opening: Opening): App {
   function $<T extends HTMLElement = HTMLElement>(id: string): T {
     const el = doc.getElementById(id);
     if (el === null) throw new Error(`画面に #${id} がありません`);
@@ -162,6 +184,22 @@ export function startApp(doc: Document, env: AppEnv): App {
   function track(p: Promise<unknown>): void {
     pending.add(p);
     p.finally(() => pending.delete(p)).catch(() => {});
+  }
+
+  // ---------- 記録の変化の控え（判断 9fba） ----------
+  const recorder = new ChangeRecorder(env.changeLog, env.store, env.now, env.newId);
+  const msText = (ms: number | null) => (ms === null ? "できませんでした" : `${ms} ミリ秒`);
+  /** 確かめ用のページにだけ、控えの速さを出す（ナンのスマホで、控えが使えているかを見るため） */
+  function showTimes(writeMs: number | null | undefined): void {
+    if (!env.trial) return;
+    const written = writeMs === undefined ? "" : `、書く: ${msText(writeMs)}`;
+    $("trialTimes").textContent = `控えを読む: ${msText(opening.readMs)}${written}`;
+    $("trialTimes").hidden = false;
+  }
+  /** 記録を変えて保存したら、すぐあとに呼ぶ。ok は、全部保存できたか */
+  function logChange(change: RecordChange, ok: boolean): void {
+    const start = env.now();
+    track(recorder.record(change, ok).then((done) => showTimes(done ? env.now() - start : null)));
   }
 
   // ---------- 問題作り ----------
@@ -255,26 +293,27 @@ export function startApp(doc: Document, env: AppEnv): App {
     notes = next;
     const ok = env.store.saveNotes(notes);
     markSaved(ok);
+    logChange({ kind: "note", key, note: notes.get(key) ?? null }, ok);
     return ok;
   }
 
-  function save(): void {
+  function save(): boolean {
     solvedCount = Math.max(solvedCount, env.store.storedSolvedCount());
-    markSaved(
-      env.store.saveGame({
-        puzzle: P,
-        st,
-        elapsed: curElapsed(),
-        won,
-        solvedCount,
-        hints,
-        autoX: autoX.checked,
-        autoXUsed,
-        received,
-        size: Number(sizeSel.value),
-        diff: Number(diffSel.value),
-      }),
-    );
+    const ok = env.store.saveGame({
+      puzzle: P,
+      st,
+      elapsed: curElapsed(),
+      won,
+      solvedCount,
+      hints,
+      autoX: autoX.checked,
+      autoXUsed,
+      received,
+      size: Number(sizeSel.value),
+      diff: Number(diffSel.value),
+    });
+    markSaved(ok);
+    return ok;
   }
 
   function curElapsed(): number {
@@ -488,7 +527,14 @@ export function startApp(doc: Document, env: AppEnv): App {
     }
     records.push(rec);
     const recorded = env.store.saveRecords(records);
-    markSaved(boardSaved && noteSaved && receivedSaved && recorded);
+    const saved = boardSaved && noteSaved && receivedSaved && recorded;
+    markSaved(saved);
+    // クリア済みの盤面と「クリア ○ 問」も保存してから、控えに書く
+    const gameSaved = save();
+    logChange(
+      clearChange(rec, { solvedCount, records, boards, notes, received: receivedBoards }),
+      saved && gameSaved,
+    );
     winKey = key;
     lastWin = { rec, code, autoX: autoXUsed };
     $("winShareMsg").hidden = true;
@@ -517,7 +563,6 @@ export function startApp(doc: Document, env: AppEnv): App {
         : "全部の猫が見つかりました！（記録を保存できませんでした。「記録」を見てください）",
     );
     $("solved").textContent = String(solvedCount);
-    save();
   }
 
   // ---------- 盤面の操作 ----------
@@ -1191,6 +1236,9 @@ export function startApp(doc: Document, env: AppEnv): App {
     const yes = env.confirm(CLEAR_CONFIRM_MESSAGE);
     $("recClearConfirm").hidden = true;
     if (!yes) return;
+    // ほかのタブで増えた記録も含めて消す
+    syncFromStore();
+    const change = eraseChange({ solvedCount, records, boards }, env.now());
     records = [];
     boards = new Map();
     notes = new Map();
@@ -1198,12 +1246,13 @@ export function startApp(doc: Document, env: AppEnv): App {
     editingKey = null;
     detailKey = null;
     // 記録を先に消す（盤面の形や備考、もらった盤面の印だけが残っても害は無い）
-    markSaved(
+    const ok =
       env.store.saveRecords(records) &&
-        env.store.saveBoards(boards) &&
-        env.store.saveNotes(notes) &&
-        env.store.saveReceived(receivedBoards),
-    );
+      env.store.saveBoards(boards) &&
+      env.store.saveNotes(notes) &&
+      env.store.saveReceived(receivedBoards);
+    markSaved(ok);
+    logChange(change, ok);
     renderHist();
   };
 
@@ -1236,7 +1285,7 @@ export function startApp(doc: Document, env: AppEnv): App {
   };
   function importText(text: string | null): void {
     const data = text === null ? null : parseExport(text);
-    if (data === null) {
+    if (text === null || data === null) {
       showImportMessage(IMPORT_MESSAGES.unreadable);
       return;
     }
@@ -1266,7 +1315,8 @@ export function startApp(doc: Document, env: AppEnv): App {
     receivedBoards = nextReceived;
     solvedCount = merged.solvedCount;
     $("solved").textContent = String(solvedCount);
-    save();
+    // 上で保存に失敗したときは「そのまま」と知らせて終わるので、控えにも書かない
+    logChange({ kind: "import", text }, save());
     renderHist();
     showImportMessage(added > 0 ? IMPORT_MESSAGES.added(added) : IMPORT_MESSAGES.noneAdded);
   }
@@ -1343,6 +1393,9 @@ export function startApp(doc: Document, env: AppEnv): App {
 
   // ---------- 起動 ----------
   $("trialNote").hidden = !env.trial;
+  showTimes(undefined);
+  $("restoredNote").textContent = opening.restored > 0 ? restoredMessage(opening.restored) : "";
+  $("restoredNote").hidden = opening.restored === 0;
   const saved = env.store.loadGame();
   if (saved !== null) {
     autoX.checked = saved.autoX;

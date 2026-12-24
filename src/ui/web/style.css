@@ -443,6 +443,11 @@ button:disabled {
   position: absolute;
 }
 /* 確かめ用のページだけに出す断り書き */
+.restored {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 700;
+}
 .trial {
   margin: 0;
   padding: 8px 12px;
