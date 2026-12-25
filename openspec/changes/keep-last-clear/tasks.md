@@ -32,7 +32,7 @@
 
 - [x] 4.1 `code-reviewer` と `test-reviewer` のレビューを受け、`review.md` に残す
 - [x] 4.2 `just check` が通ることを確かめる
-- [ ] 4.3 確かめ用の版を置く
+- [x] 4.3 確かめ用の版を置く（2026-12-25、fc602c3 の内容を gh-pages の 06a3dba で配信。公開されたファイルは配信したものと同じ。`just check-offline` も 29 項目 OK）
 - [ ] 4.4 ナンがスマホで確かめて OK する。手順は `nan-check.md`
 
 ## Workflow follow-up
