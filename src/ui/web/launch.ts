@@ -5,6 +5,9 @@ import { type App, type AppEnv, startApp } from "./app.ts";
 
 export async function launch(doc: Document, env: AppEnv): Promise<App> {
   const start = env.now();
+  const loading = doc.getElementById("loading");
+  if (loading !== null) loading.hidden = false;
   const { available, count } = await restoreChanges(env.changeLog, env.store, start);
+  if (loading !== null) loading.hidden = true;
   return startApp(doc, env, { restored: count, readMs: available ? env.now() - start : null });
 }

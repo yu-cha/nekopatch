@@ -7,8 +7,8 @@ import type { ChangeLogStore, StoredChange } from "../../core/index.ts";
 export const MAIN_CHANGES = "nekopatch-changes";
 export const TRIAL_CHANGES = "nekopatch-preview-changes";
 
-/** 開いたときに、控えを読み終わるのを何ミリ秒まで待つか。過ぎたら、控えを使わずにゲームを始める */
-export const READ_WAIT_MS = 3000;
+/** 開いたときに、控えを読み終わるのを、読み直しも合わせて何ミリ秒まで待つか。過ぎたら、控えを使わずにゲームを始める */
+export const READ_WAIT_MS = 6000;
 
 const STORE = "changes";
 
@@ -71,10 +71,13 @@ export function indexedDbChangeLog(factory: IDBFactory | undefined, name: string
     });
   }
 
+  let deadline: number | null = null;
   return {
     readAll() {
+      deadline ??= Date.now() + READ_WAIT_MS;
+      const wait = Math.max(0, deadline - Date.now());
       return new Promise((resolve) => {
-        const timer = setTimeout(() => resolve(null), READ_WAIT_MS);
+        const timer = setTimeout(() => resolve(null), wait);
         read()
           .catch(() => null)
           .then((all) => {

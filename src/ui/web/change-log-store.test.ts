@@ -26,8 +26,8 @@ describe("控えの置き場所（IndexedDB）", () => {
       .then((r) => {
         result = r;
       });
-    expect(READ_WAIT_MS).toBe(3000);
-    await vi.advanceTimersByTimeAsync(2999);
+    expect(READ_WAIT_MS).toBe(6000);
+    await vi.advanceTimersByTimeAsync(5999);
     expect(result).toBe("まだ");
     await vi.advanceTimersByTimeAsync(1);
     expect(result).toBeNull();

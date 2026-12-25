@@ -12,6 +12,7 @@ import {
   REGION_NAMES,
   type RecordNote,
   recordKey,
+  restoreChanges,
   solutionCells,
 } from "../../core/index.ts";
 import {
@@ -27,7 +28,7 @@ import {
 } from "./app.ts";
 import { launch } from "./launch.ts";
 import { persistMessage } from "./persistence.ts";
-import { MAIN_KEYS, SaveStore, TRIAL_KEYS, trialStorage } from "./save-store.ts";
+import { MAIN_KEYS, SaveStore, type StorageKeys, TRIAL_KEYS, trialStorage } from "./save-store.ts";
 import type { ShareResult } from "./share.ts";
 import { MemoryChangeLog, MemoryStorage, seededRandom } from "./test-support.ts";
 
@@ -159,6 +160,7 @@ async function start(options: Options = {}): Promise<Harness> {
   const app = await launch(document, env);
   running.push(app);
   await app.whenIdle();
+  watches = [{ from: snapshot(kv), kv, log, keys: options.trial ? TRIAL_KEYS : MAIN_KEYS }];
   return {
     app,
     kv,
@@ -249,8 +251,44 @@ function resetPage(): void {
 
 beforeEach(resetPage);
 
-afterEach(() => {
-  for (const app of running.splice(0)) app.stop();
+/** 開いた時点の保存と、今の保存・控え。記録の変化が、全部控えに書かれているかを見張るのに使う */
+interface Watch {
+  readonly from: MemoryStorage;
+  readonly kv: MemoryStorage;
+  readonly log: MemoryChangeLog;
+  readonly keys: StorageKeys;
+}
+let watches: Watch[] = [];
+/** 保存や控えをわざと直に書き換える・失敗させるテストで呼ぶ。見張りを外す */
+function unwatch(): void {
+  watches = [];
+}
+/** 記録に関わる値（並びをそろえる） */
+function recordsIn(kv: MemoryStorage, keys: StorageKeys) {
+  const read = (key: string, empty: string) => JSON.parse(kv.getItem(key) ?? empty);
+  const { boards, notes, received } = keys;
+  return {
+    records: storedRecords(kv, keys.history).map(recordKey).sort(),
+    others: [boards, notes, received].map((key) => read(key, "{}")),
+    solved: read(keys.game, "{}").solvedCount ?? 0,
+  };
+}
+
+afterEach(async () => {
+  const apps = running.splice(0);
+  for (const app of apps) await app.whenIdle();
+  for (const app of apps) app.stop();
+  // 開いた時点に巻き戻しても、控えのやり直しで今と同じになるか。ならなければ、控えに書き忘れた変化がある
+  const all = watches;
+  watches = [];
+  for (const { from, kv, log, keys } of all) {
+    if (!log.available) continue;
+    const replayed = new SaveStore(from, keys, () => TODAY);
+    await (await restoreChanges(log, replayed, TODAY)).tidied;
+    expect(recordsIn(from, keys), "控えに書き忘れた変化があります（logChange）").toEqual(
+      recordsIn(kv, keys),
+    );
+  }
 });
 
 describe("記録を数の上限なく残す", () => {
@@ -344,6 +382,7 @@ describe("ほかのタブで増えた記録を消さない", () => {
     expect(saved.slice(0, 4)).toEqual([A, A2, B, C]);
     expect(text("solved")).toBe("814");
     expect(JSON.parse(kv.getItem(MAIN_KEYS.game) ?? "").solvedCount).toBe(814);
+    unwatch();
   });
 
   it("別のタブで増えた記録を、開いている記録の画面に出す", async () => {
@@ -356,6 +395,7 @@ describe("ほかのタブで増えた記録を消さない", () => {
     h.notifyOtherTab();
     expect(document.querySelectorAll(LIST_ROWS)).toHaveLength(4);
     expect(text("solved")).toBe("813");
+    unwatch();
   });
 
   it("ほかのタブのクリアの数が多ければ、遊びかけの保存で小さい数に戻さない", async () => {
@@ -364,6 +404,7 @@ describe("ほかのタブで増えた記録を消さない", () => {
     otherTabClears(kv, 813);
     click("clearXBtn"); // 盤面を保存する操作
     expect(JSON.parse(kv.getItem(MAIN_KEYS.game) ?? "").solvedCount).toBe(813);
+    unwatch();
   });
 });
 
@@ -394,6 +435,7 @@ describe("読めない保存データを消さない", () => {
     click("recBtn");
     expect($("recSaveError").hidden).toBe(false);
     expect(text("msgText")).toContain("記録を保存できませんでした");
+    unwatch();
   });
 });
 
@@ -1364,6 +1406,7 @@ describe("クリアの画面で備考を書く", () => {
     click("winSave");
     expect(text("winSaved")).toBe("保存できませんでした。「記録」を見てください");
     expect($("recSaveError").hidden).toBe(false);
+    unwatch();
   });
 
   it("クリアの画面の難を押すと印が付き、もう一度押すと外れる", async () => {
@@ -1478,6 +1521,7 @@ describe("記録の一覧から備考を書き直す", () => {
     clickInEditor("noteClose");
     expect(remarkOf(A)).toBe("ほかのタブ");
     expect(remarkOf(B)).toBe("書きかけ");
+    unwatch();
   });
 });
 
@@ -1713,6 +1757,7 @@ describe("備考と印は、記録とは別のキーに置く", () => {
       [recordKey(B)]: { memo: "二つ目" },
     });
     expect(remarkOf(A)).toBe("一つ目");
+    unwatch();
   });
 
   it("読めない備考の保存データは、消さずに別の場所に残す", async () => {
@@ -3136,8 +3181,12 @@ describe("控えから、消した記録を戻さない", () => {
     const h = await start({ kv: threeRecords() });
     solveTaking(h, 65000);
     typeInto($("winMemo"), "ひみつの文");
-    eraseAll();
     await h.app.whenIdle();
+    eraseAll();
+    // 帳面にも控えにも、すぐに残らない（次に開くのを待たない）
+    expect(h.kv.getItem(MAIN_KEYS.ledger)).not.toContain("ひみつの文");
+    await h.app.whenIdle();
+    expect(JSON.stringify(h.log.items)).not.toContain("ひみつの文");
     const { kv } = await reopen(h, snapshot(h.kv));
     expect(storedRecords(kv)).toEqual([]);
     expect(h.log.items).toHaveLength(1);
@@ -3192,6 +3241,7 @@ describe("控えに書けなかった変化を、古い控えで打ち消さな�
     solveTaking(h, 65000);
     const { kv, log } = await whileUnavailable(h, before, () => eraseAll());
     expect(storedRecords(kv)).toEqual([]);
+    expect($("restoredNote").hidden).toBe(true);
     // 捨てられなかった、消す前の控えも捨てる
     expect(log.items).toHaveLength(1);
   });
@@ -3299,5 +3349,91 @@ describe("控えが使えなくても、今までどおり遊べる", () => {
     expect(text("trialTimes")).toBe("控えを読む: 0 ミリ秒、書く: 0 ミリ秒");
     await reopen(h, new MemoryStorage(), { trial: false });
     expect($("trialTimes").hidden).toBe(true);
+  });
+});
+
+describe("控えから戻すときの細かい場合", () => {
+  it("記録だけ保存できなかったクリアは、書けるようになったら戻る", async () => {
+    const h = await start({ kv: threeRecords() });
+    h.kv.failKey = MAIN_KEYS.history;
+    solveTaking(h, 65000);
+    await h.app.whenIdle();
+    h.kv.failKey = null;
+    const { kv } = await reopen(h, h.kv);
+    expect(storedRecords(kv)).toHaveLength(4);
+  });
+  it("戻した記録を保存できなかったら、次に開いたときに戻す", async () => {
+    const h = await start({ kv: threeRecords() });
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    before.failKey = MAIN_KEYS.history;
+    const second = await reopen(h, before);
+    expect(storedRecords(second.kv)).toHaveLength(3);
+    before.failKey = null;
+    const third = await reopen(second, second.kv);
+    expect(storedRecords(third.kv)).toHaveLength(4);
+  });
+  it("大きさの違う 2 問が巻き戻ったら、最後の盤面の大きさで始まる", async () => {
+    const h = await start();
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    choose("size", "6");
+    await h.app.whenIdle();
+    solveTaking(h, 65000);
+    await reopen(h, before);
+    expect(($("size") as HTMLSelectElement).value).toBe("6");
+    expect(boardRegions()).toHaveLength(36);
+  });
+  it("遊びかけの盤面のヒント・自動×・もらった印・時間が残る", async () => {
+    const h = await start({ link: linkOf(PA) });
+    playShared();
+    setAutoX(true);
+    h.clock.now += 30000;
+    const other = halfway(h);
+    const hints = text("hintCount");
+    expect(hints).not.toBe("0");
+    const played = parseSavedGame(other.getItem(MAIN_KEYS.game)).game?.playing;
+    click("newBtn");
+    await h.app.whenIdle();
+    solveTaking(h, 65000);
+    const { kv } = await reopen(h, other);
+    const now = parseSavedGame(kv.getItem(MAIN_KEYS.game)).game;
+    expect(storedRecords(kv)).toHaveLength(1);
+    expect(text("hintCount")).toBe(hints);
+    expect(now?.playing?.received).toEqual(played?.received);
+    expect(now?.playing?.autoXUsed).toBe(true);
+    expect(now?.playing?.elapsed).toBeGreaterThanOrEqual(30000);
+    expect(now?.autoX).toBe(true);
+  });
+  it("備考を消したあとに巻き戻っても、備考は消えたまま", async () => {
+    const h = await start({ kv: withNotes([A, B], [[A, { memo: "前の文" }]]) });
+    const before = snapshot(h.kv);
+    click("recBtn");
+    clickNote(A);
+    typeInto(editor(), "");
+    const { kv } = await reopen(h, before);
+    expect(storedNotes(kv)).toEqual({});
+  });
+  it("戻ったクリアのあとの、もう一度遊んでいる途中の盤面は外さない", async () => {
+    const h = await start();
+    const before = halfway(h);
+    solveTaking(h, 65000);
+    const { kv } = await whileUnavailable(h, before, (during) => {
+      solveTaking(during, 50000);
+      click("winRetry");
+      placeOneCatWithHints();
+    });
+    expect(storedRecords(kv)).toHaveLength(2);
+    expect(catsOnBoard()).toBe(1);
+  });
+
+  it("画面を離れているあいだに始まっても、戻るまで時間を進めない", async () => {
+    Object.defineProperty(document, "hidden", { value: true, configurable: true });
+    const h = await start();
+    Object.defineProperty(document, "hidden", { value: false, configurable: true });
+    h.clock.now += 3 * 60 * 60 * 1000;
+    document.dispatchEvent(new Event("visibilitychange"));
+    solveTaking(h, 60000);
+    expect(last(storedRecords(h.kv)).t).toBe(60000);
   });
 });

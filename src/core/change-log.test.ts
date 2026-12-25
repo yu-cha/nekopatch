@@ -67,13 +67,14 @@ class Saved implements SavedData {
 
 class Log implements ChangeLogStore {
   items: StoredChange[] = [];
-  available = true;
+  canRead = true;
+  canWrite = true;
   private order = 0;
   async readAll() {
-    return this.available ? [...this.items] : null;
+    return this.canRead ? [...this.items] : null;
   }
   async update(remove: readonly number[], add: readonly unknown[]) {
-    if (!this.available) throw new Error("使えません");
+    if (!this.canWrite) throw new Error("使えません");
     this.items = this.items.filter((c) => !remove.includes(c.order));
     for (const value of add) this.items.push({ order: ++this.order, value });
   }
@@ -146,6 +147,12 @@ function afterImport(data: RecordsData, text: string): RecordsData {
   const file = parseExport(text);
   if (file === null) throw new Error("読めないファイル");
   return importRecords(data, file).data;
+}
+
+function first(p: Player): ClearRecord {
+  const [rec] = p.saved.data.records;
+  if (rec === undefined) throw new Error("記録がありません");
+  return rec;
 }
 
 /** 比べやすい形。「クリア ○ 問」は別に比べる */
@@ -221,7 +228,7 @@ describe("記録の変化の控え", () => {
     expect(p.saved.data.notes?.get(recordKey(rec))).toEqual({ memo: "新しい" });
   });
 
-  it("時計が戻っても、消した記録は戻らず、消したあとの変化が勝つ", async () => {
+  it("時計が戻っても、消した記録は戻らない", async () => {
     const p = new Player();
     await p.clear(1);
     const before = p.saved.clone();
@@ -234,7 +241,7 @@ describe("記録の変化の控え", () => {
 
   it("書き終わっていない変化は、決めた量を超えたら古い方から捨てる", async () => {
     const p = new Player();
-    p.log.available = false;
+    p.log.canWrite = false;
     const long = exportText({ ...EMPTY, records: [old] }, new Date(START)).padEnd(200_000);
     for (let i = 0; i < 4; i++) await p.import(long);
     const ids = p.saved.loadLedger().unsent.map((v) => (v as { id: string }).id);
@@ -250,33 +257,130 @@ describe("記録の変化の控え", () => {
     expect(parseLedger(serializeLedger(ledger))).toEqual(ledger);
   });
 
-  // 急に終わると、最後に控えに書けてからあとの、どこかの時点に巻き戻る。控えを使えない回の変化は、
-  // 巻き戻れば控えにも残らないので、その回より前には巻き戻さない（守れない範囲。design.md）
+  it("読めないが書けた回のあとも、起きた順に並べる", async () => {
+    const p = new Player();
+    await p.clear(1);
+    const rec = first(p);
+    const before = p.saved.clone();
+    p.log.canWrite = false;
+    p.now += 60000;
+    await p.note(rec, "古い");
+    // 次の回は、読むのは時間切れ、書くのはできる。前に書けなかった分も一緒に書く
+    p.log.canWrite = true;
+    p.log.canRead = false;
+    p.now += 60000;
+    await p.open();
+    await p.note(rec, "新しい");
+    expect(p.saved.loadLedger().unsent).toEqual([]);
+    // 置き場所の並びが前後しても、日時の順にやり直す
+    p.log.items.reverse();
+    p.log.canRead = true;
+    p.saved = before;
+    await p.open();
+    expect(p.saved.data.notes?.get(recordKey(rec))).toEqual({ memo: "新しい" });
+  });
+
+  it("時計が戻った回の備考も、あとに書いた方が勝つ", async () => {
+    const p = new Player();
+    await p.clear(1);
+    const rec = first(p);
+    const before = p.saved.clone();
+    await p.note(rec, "古い");
+    p.now -= DAY;
+    await p.note(rec, "新しい");
+    p.saved = before.clone();
+    await p.open();
+    expect(p.saved.data.notes?.get(recordKey(rec))).toEqual({ memo: "新しい" });
+    // 戻したあとに書いたものは、さらに新しい
+    const restored = p.saved.clone();
+    await p.note(rec, "もっと新しい");
+    p.saved = before.clone();
+    await p.open();
+    expect(p.saved.data.notes?.get(recordKey(rec))).toEqual({ memo: "もっと新しい" });
+    expect(restored.loadLedger().applied.size).toBe(3);
+  });
+
+  it("控えに書けなかった変化は、次に開いて書けなくても帳面に残る", async () => {
+    const p = new Player();
+    p.log.canWrite = false;
+    await p.clear(1);
+    await p.open();
+    expect(p.saved.loadLedger().unsent).toHaveLength(1);
+    p.log.canWrite = true;
+    await p.open();
+    expect(p.saved.loadLedger().unsent).toEqual([]);
+    expect(p.log.items).toHaveLength(1);
+  });
+
+  it("控えが使えない回に別の盤面をクリアしても、クリアの数は両方の分", async () => {
+    const p = new Player();
+    p.saved.data = { ...EMPTY, solvedCount: 812 };
+    const before = p.saved.clone();
+    await p.clear(1);
+    p.saved = before;
+    p.log.canRead = false;
+    p.now += 60000;
+    await p.open();
+    await p.clear(2);
+    p.log.canRead = true;
+    p.now += 60000;
+    await p.open();
+    expect(p.saved.data.records).toHaveLength(2);
+    expect(p.saved.data.solvedCount).toBe(814);
+  });
+
+  it("あとの版が書いた知らない種類の控えは、控えも印も消さない", async () => {
+    const p = new Player();
+    await p.clear(1);
+    p.log.items.push({ order: 99, value: { id: "future", at: START, kind: "future" } });
+    const ledger = p.saved.loadLedger();
+    p.saved.saveLedger({ ...ledger, applied: new Map(ledger.applied).set("future", START) });
+    p.now += 8 * DAY;
+    await p.open();
+    expect(p.log.items.map((c) => c.order)).toEqual([99]);
+    expect([...p.saved.loadLedger().applied.keys()]).toEqual(["future"]);
+  });
+
+  it("決めた量を超える大きい読み込みも、一番新しい 1 つは帳面に残す", async () => {
+    const p = new Player();
+    p.log.canWrite = false;
+    await p.import(FILE.padEnd(UNSENT_MAX + 1));
+    expect(p.saved.loadLedger().unsent).toHaveLength(1);
+  });
+
+  // 急に終わると、印を付けて 7 日以内の、どこかの時点に巻き戻る（何回か開いた前のこともある）。
+  // 控えに書けなかった変化は、巻き戻ればどこにも残らないので、その前には巻き戻さない（守れない範囲。design.md）
   it("どんな順に操作して急に終わっても、起きた順にやった結果と同じになる", async () => {
-    for (let seed = 1; seed <= 400; seed++) {
+    let deep = 0;
+    for (let seed = 1; seed <= 300; seed++) {
       const random = seededRandom(seed);
       const pick = (n: number) => Math.floor(random() * n);
+      const step = seed % 2 === 0 ? DAY : 60000;
       const p = new Player();
       let truth = EMPTY;
-      let everUnavailable = false;
-      let points = [p.saved.clone()];
+      let unsentFrom: number | null = null;
+      let everFailed = false;
+      let opens = 0;
+      let points = [{ t: p.now, saved: p.saved.clone(), opens }];
       const steps: string[] = [];
-      for (let i = 0; i < 25; i++) {
-        p.now += 1000 + pick(3) * DAY;
+      for (let i = 0; i < 40; i++) {
+        p.now += 1000 + pick(3) * step;
         const records = p.saved.data.records;
         const rec = records[pick(records.length || 1)];
-        const what = pick(9);
+        const what = pick(10);
+        let changed = true;
         if (what <= 2) {
           const k = pick(4);
           steps.push(`クリア ${k}`);
           await p.clear(k);
           truth = afterClear(truth, { at: p.now, n: 6, d: 1, t: 60000, h: 0 }, k);
         } else if (what === 3 && rec !== undefined) {
-          steps.push(`備考 ${i}`);
-          await p.note(rec, `文${i}`);
+          const memo = pick(4) === 0 ? "" : `文${i}`;
+          steps.push(`備考「${memo}」`);
+          await p.note(rec, memo);
           // 巻き戻って見えていただけの、消したはずの記録に書いた備考は、記録と一緒に消える
           if (truth.records.some((r) => recordKey(r) === recordKey(rec)))
-            truth = afterNote(truth, rec, `文${i}`);
+            truth = afterNote(truth, rec, memo);
         } else if (what === 4) {
           steps.push("全部消す");
           await p.erase();
@@ -286,23 +390,39 @@ describe("記録の変化の控え", () => {
           await p.import(FILE);
           truth = afterImport(truth, FILE);
         } else {
-          if (what >= 7) p.saved = (points[pick(points.length)] ?? p.saved).clone();
-          p.log.available = pick(4) > 0;
-          steps.push(
-            `${what >= 7 ? "急に終わって" : ""}開く${p.log.available ? "" : "（控えなし）"}`,
-          );
-          if (p.log.available) points = [];
-          else everUnavailable = true;
+          changed = false;
+          if (what >= 7) {
+            const from = unsentFrom ?? 0;
+            const able = points.flatMap(({ t }, j) =>
+              j >= from && p.now - t <= KEEP_MS ? [j] : [],
+            );
+            const j = able[pick(able.length || 1)];
+            const point = j === undefined ? undefined : points[j];
+            if (j !== undefined && point !== undefined) {
+              p.saved = point.saved.clone();
+              if (opens > point.opens) deep++;
+              steps.push(`${points.length - 1 - j} つ前に巻き戻る`);
+              points = points.slice(0, j + 1);
+            }
+          }
+          const mode = pick(8);
+          p.log.canRead = mode > 1;
+          p.log.canWrite = mode !== 0 && mode !== 2;
+          if (mode <= 2) everFailed = true;
+          steps.push(`開く（読む ${p.log.canRead}、書く ${p.log.canWrite}）`);
           await p.open();
-          if (p.log.available)
-            expect(shape(p.saved.data), `種 ${seed}: ${steps.join("、")}`).toEqual(shape(truth));
-          if (p.log.available && !everUnavailable)
-            expect(p.saved.data.solvedCount, `種 ${seed}`).toBe(truth.solvedCount);
+          opens++;
+          if (p.log.canRead) {
+            if (p.log.canWrite) unsentFrom = null;
+            const where = `種 ${seed}: ${steps.join("、")}`;
+            expect(shape(p.saved.data), where).toEqual(shape(truth));
+            if (!everFailed) expect(p.saved.data.solvedCount, where).toBe(truth.solvedCount);
+          }
         }
-        // 控えが使えない回は、その回の今にしか巻き戻らない
-        if (!p.log.available) points = [];
-        points.push(p.saved.clone());
+        points.push({ t: p.now, saved: p.saved.clone(), opens });
+        if (changed && !p.log.canWrite) unsentFrom = points.length - 1;
       }
     }
+    expect(deep).toBeGreaterThan(100);
   });
 });

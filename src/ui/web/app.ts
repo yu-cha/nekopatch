@@ -323,8 +323,9 @@ export function startApp(doc: Document, env: AppEnv, opening: Opening): App {
     $("timer").textContent = fmt(curElapsed());
   }, 500);
   function startTimer(): void {
-    // 送られてきた盤面の案内を出しているあいだは、時間を進めない
-    if (!running && !won && $("shared").hidden) {
+    // 送られてきた盤面の案内を出しているあいだと、画面を離れているあいだは、時間を進めない
+    // （開く途中や問題を作る途中で離れると、隠れたまま始まることがある。戻ったら visibilitychange が始める）
+    if (!running && !won && !doc.hidden && $("shared").hidden) {
       running = true;
       startT = env.now();
     }

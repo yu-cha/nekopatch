@@ -6,6 +6,8 @@ import type { KeyValue } from "./save-store.ts";
 export class MemoryStorage implements KeyValue {
   readonly items = new Map<string, string>();
   failWrites = false;
+  /** このキーへの書き込みだけを失敗させる（大きい値だけが入らないとき） */
+  failKey: string | null = null;
   constructor(initial: Record<string, string> = {}) {
     for (const [k, v] of Object.entries(initial)) this.items.set(k, v);
   }
@@ -13,7 +15,7 @@ export class MemoryStorage implements KeyValue {
     return this.items.get(key) ?? null;
   }
   setItem(key: string, value: string): void {
-    if (this.failWrites) throw new Error("QuotaExceededError");
+    if (this.failWrites || key === this.failKey) throw new Error("QuotaExceededError");
     this.items.set(key, value);
   }
   keysStartingWith(prefix: string): string[] {

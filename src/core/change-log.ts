@@ -151,12 +151,12 @@ function idOf(value: unknown): unknown {
   return typeof value === "object" && value !== null ? (value as { id?: unknown }).id : undefined;
 }
 
-/** 書き終わっていない変化が UNSENT_MAX を超えたら、古い方から捨てる */
+/** 書き終わっていない変化が UNSENT_MAX を超えたら、古い方から捨てる。一番新しい 1 つは、大きくても残す */
 function limit(unsent: readonly unknown[]): readonly unknown[] {
   const sizes = unsent.map((v) => JSON.stringify(v).length);
   let total = sizes.reduce((a, b) => a + b, 0);
   let drop = 0;
-  while (total > UNSENT_MAX && drop < sizes.length) total -= sizes[drop++] ?? 0;
+  while (total > UNSENT_MAX && drop < sizes.length - 1) total -= sizes[drop++] ?? 0;
   return unsent.slice(drop);
 }
 
@@ -216,27 +216,35 @@ function redo(data: RecordsData, step: Step): RecordsData {
 /** index.html の、盤面の大きさと難しさのはじめの選択 */
 const FIRST_CHOICE = { n: 8, d: 2 } as const;
 
+/** やり直したクリア。isNew は、まだ記録に入っていなかったか */
+interface RedoneClear {
+  readonly file: RecordsData;
+  readonly isNew: boolean;
+}
+
 /**
  * 記録を戻したあとの、遊びかけの状態。変える所が無ければ null。
- * cleared（まだ記録に入っていなかったクリア）と同じ盤面が途中のまま残っていたら、クリア済みとして外す
+ * 途中のまま残っている盤面の、最後のクリアが、まだ記録に入っていなかったものなら、クリア済みとして外す
+ * （記録に入っているクリアなら、そのあとでもう一度遊んでいる途中）
  */
 function restoredGame(
   game: SavedGame | null,
-  cleared: readonly RecordsData[],
+  clears: readonly RedoneClear[],
   solvedCount: number,
 ): GameState | null {
   const playing = game?.playing ?? null;
-  const isPlaying = (file: RecordsData): boolean => {
+  const isPlaying = ({ file }: RedoneClear): boolean => {
     const [rec] = file.records;
     if (playing === null || rec === undefined) return false;
     const { N, reg, diff } = playing.puzzle;
     return rec.n === N && rec.d === diff && file.boards.get(recordKey(rec)) === encodeBoard(N, reg);
   };
-  const done = cleared.some(isPlaying);
+  const done = clears.findLast(isPlaying)?.isNew === true;
   if (!done && (game?.solvedCount ?? 0) === solvedCount) return null;
   const left = done ? null : playing;
   // 遊びかけが無ければ、最後にクリアした盤面と同じ大きさ・難しさの、新しい問題で始まる
-  const last = left === null ? cleared.at(-1)?.records[0] : undefined;
+  const latest = clears.at(-1);
+  const last = left === null && latest?.isNew === true ? latest.file.records[0] : undefined;
   return {
     puzzle: left?.puzzle ?? null,
     st: left?.st ?? [],
@@ -269,15 +277,21 @@ interface Timeline {
   readonly orders: ReadonlyMap<string, readonly number[]>;
   /** 帳面にだけある変化 */
   readonly onlyInLedger: readonly unknown[];
+  /** 読めない控えの id。印を外さない（あとの版が書いた控えの印を消すと、その版に戻ったときにやり直しになる） */
+  readonly unreadable: ReadonlySet<unknown>;
 }
 
 function timeline(stored: readonly StoredChange[], ledger: Ledger): Timeline {
   const byId = new Map<string, LoggedChange>();
   const orders = new Map<string, number[]>();
   const onlyInLedger: unknown[] = [];
+  const unreadable = new Set<unknown>();
   for (const { order, value } of stored) {
     const c = readChange(value);
-    if (c === null) continue;
+    if (c === null) {
+      unreadable.add(idOf(value));
+      continue;
+    }
     byId.set(c.id, c);
     orders.set(c.id, [...(orders.get(c.id) ?? []), order]);
   }
@@ -287,7 +301,12 @@ function timeline(stored: readonly StoredChange[], ledger: Ledger): Timeline {
     byId.set(c.id, c);
     onlyInLedger.push(value);
   }
-  return { changes: [...byId.values()].sort((a, b) => a.at - b.at), orders, onlyInLedger };
+  return {
+    changes: [...byId.values()].sort((a, b) => a.at - b.at),
+    orders,
+    onlyInLedger,
+    unreadable,
+  };
 }
 
 /**
@@ -327,14 +346,14 @@ async function restore(log: ChangeLogStore, saved: SavedData, now: number): Prom
   if (from >= 0) {
     const { data, game } = saved.loadAll();
     const before = new Set(data.records.map(recordKey));
-    const cleared: RecordsData[] = [];
+    const clears: RedoneClear[] = [];
     let next = data;
     // 印のある控えも、間のものからは順にやり直す（古い備考で、新しい備考を上書きしないため）
     for (const c of changes.slice(from)) {
       next = redo(next, c.step);
-      if (c.step.kind === "clear" && isNew(c)) cleared.push(c.step.file);
+      if (c.step.kind === "clear") clears.push({ file: c.step.file, isNew: isNew(c) });
     }
-    if (saved.saveAll(next, restoredGame(game, cleared, next.solvedCount))) {
+    if (saved.saveAll(next, restoredGame(game, clears, next.solvedCount))) {
       const applied = new Map(ledger.applied);
       for (const c of changes) if (!applied.has(c.id)) applied.set(c.id, now);
       const last = Math.max(ledger.last, changes.at(-1)?.at ?? 0);
@@ -358,7 +377,7 @@ async function tidy(
   ledger: Ledger,
   now: number,
 ): Promise<void> {
-  const { changes, orders, onlyInLedger } = line;
+  const { changes, orders, onlyInLedger, unreadable } = line;
   const old = (markedAt: number | undefined) => markedAt !== undefined && now - markedAt > KEEP_MS;
   const erased = changes.findLastIndex((c) => c.step.kind === "erase");
   const stop = changes.findIndex((c) => !old(ledger.applied.get(c.id)));
@@ -374,7 +393,9 @@ async function tidy(
   const current = saved.loadLedger();
   const next: Ledger = {
     // 控えの無くなった印を外す。新しい印は、ほかのタブが控えを書いている途中かもしれないので残す
-    applied: new Map([...current.applied].filter(([id, at]) => left.has(id) || !old(at))),
+    applied: new Map(
+      [...current.applied].filter(([id, at]) => left.has(id) || unreadable.has(id) || !old(at)),
+    ),
     unsent: current.unsent.filter((v) => !settled.has(String(idOf(v)))),
     last: current.last,
   };
@@ -406,21 +427,23 @@ export class ChangeRecorder {
     const id = this.newId();
     const at = Math.max(now, ledger.last + 1);
     const value = { id, at, ...change };
+    // 前に書けなかった分があれば、一緒に書く。全部消したら、前の変化は残さない（消した記録や備考を残さないため）
+    const unsent = change.kind === "erase" ? [value] : limit([...ledger.unsent, value]);
     this.saved.saveLedger({
       applied: ok ? new Map(ledger.applied).set(id, now) : ledger.applied,
-      // 全部消したら、前の変化は残さない（消した記録や備考を残さないため）
-      unsent: change.kind === "erase" ? [value] : limit([...ledger.unsent, value]),
+      unsent,
       last: at,
     });
     try {
-      await (change.kind === "erase" ? this.log.restart(value) : this.log.update([], [value]));
+      await (change.kind === "erase" ? this.log.restart(value) : this.log.update([], unsent));
     } catch {
       return false;
     }
+    const sent = new Set(unsent.map(idOf));
     const after = this.saved.loadLedger();
     this.saved.saveLedger({
       ...after,
-      unsent: after.unsent.filter((v) => idOf(v) !== id),
+      unsent: after.unsent.filter((v) => !sent.has(idOf(v))),
     });
     return true;
   }

@@ -4,7 +4,9 @@
 //   比べる: node scripts/crash-check.ts <ビルドしたフォルダ>
 //   渡したビルドで、急に終わったあとに何が残るかを出すだけにする（直す前の版で消えることを見るため）
 //
-// 急に終わるのは、Chromium の全部のプロセスを SIGKILL して作る。
+// 急に終わるのは、Chromium の全部のプロセスを SIGKILL して作る。Chromium が先に localStorage を書いてしまうと
+// 巻き戻りが起きず、直っていなくても「残った」になるので、ゲームでない場所を開いて、本当に巻き戻ったかを先に見る。
+// 巻き戻らなければ、やり直す。
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,12 +32,16 @@ interface Browser {
   kill(): Promise<void>;
 }
 
-async function open(profile: string, url: string): Promise<Browser> {
-  const context = await chromium.launchPersistentContext(profile, {
+function launchProfile(profile: string): Promise<BrowserContext> {
+  return chromium.launchPersistentContext(profile, {
     executablePath: process.env.CHROMIUM ?? "chromium",
     viewport: { width: 400, height: 900 },
     args: ["--disable-gpu", "--disable-extensions", "--disable-background-networking"],
   });
+}
+
+async function open(profile: string, url: string): Promise<Browser> {
+  const context = await launchProfile(profile);
   const problems: string[] = [];
   context.on("weberror", (e) => problems.push(e.error().message));
   context.on("console", (m) => {
@@ -57,6 +63,37 @@ async function open(profile: string, url: string): Promise<Browser> {
       await sleep(500);
     },
   };
+}
+
+/** ゲームを動かさずに、スマホに書かれていた記録の件数を見る（同じ住所の、ファイルの無い場所を開く） */
+async function clearsOnDisk(profile: string, url: string, prefix = "nekopatch-"): Promise<number> {
+  const context = await launchProfile(profile);
+  const page = await context.newPage();
+  await page.goto(new URL("/none", url).href);
+  const count = await page.evaluate(
+    (key) => (JSON.parse(localStorage.getItem(key) ?? "[]") as unknown[]).length,
+    `${prefix}history-v1`,
+  );
+  await context.close();
+  return count;
+}
+
+/** 控えの件数 */
+function changesIn(page: Page, name = "nekopatch-changes"): Promise<number> {
+  return page.evaluate(async (database) => {
+    const db = await new Promise<IDBDatabase>((done, fail) => {
+      const q = indexedDB.open(database);
+      q.onsuccess = () => done(q.result);
+      q.onerror = () => fail(q.error);
+    });
+    const [store = ""] = [...db.objectStoreNames];
+    const count = await new Promise<number>((done) => {
+      const q = db.transaction(store).objectStore(store).count();
+      q.onsuccess = () => done(q.result);
+    });
+    db.close();
+    return count;
+  }, name);
 }
 
 /** 保存してある記録など。prefix は、本物が nekopatch-、確かめ用が nekopatch-preview- */
@@ -95,136 +132,153 @@ async function clearOne(page: Page, prefix = "nekopatch-", gap = 1200): Promise<
   await page.locator("#win").waitFor({ state: "visible" });
 }
 
-async function withProfile(run: (dir: string) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nekopatch-crash-check-"));
-  try {
-    await run(dir);
-  } finally {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+const TRIES = 3;
+/** 新しいプロフィールで run をする。巻き戻りが起きなかった（false）ら、やり直す */
+async function attempt(what: string, run: (dir: string) => Promise<boolean>): Promise<void> {
+  for (let i = 0; i < TRIES; i++) {
+    const dir = mkdtempSync(join(tmpdir(), "nekopatch-crash-check-"));
+    try {
+      if (await run(dir)) return;
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
   }
+  report(what, false, `${TRIES} 回とも巻き戻りが起きず、確かめられなかった`);
 }
 
 /** plays 問クリアして、wait ミリ秒後に急に終わらせ、開き直して比べる */
-function crashAfterClear(url: string, plays: number, wait: number): Promise<void> {
-  return withProfile(async (dir) => {
+function crashAfterClear(url: string, plays: number, wait: number, gap: number): Promise<void> {
+  const what = `${plays} 問クリアし、${wait / 1000} 秒後に急に終わっても、記録が残る`;
+  return attempt(what, async (dir) => {
     const a = await open(dir, url);
     await a.page.selectOption("#size", "6");
     for (let i = 0; i < plays; i++) {
       if (i > 0) await a.page.click("#winNext");
-      await clearOne(a.page);
+      await clearOne(a.page, undefined, gap);
     }
     const before = await saved(a.page);
     await sleep(wait);
     await a.kill();
+    if ((await clearsOnDisk(dir, url)) >= plays) return false;
     const b = await open(dir, url);
     const after = await saved(b.page);
     report(
-      `${plays} 問クリアし、${wait / 1000} 秒後に急に終わっても、記録が残る`,
-      after.clears === before.clears &&
-        after.boards === before.boards &&
-        after.solved === before.solved &&
+      what,
+      before.clears === plays &&
+        after.clears === plays &&
+        after.boards === plays &&
+        after.solved === plays &&
         after.cats === 0 &&
         b.problems.length === 0,
-      { before, after, problems: b.problems },
+      { after, problems: b.problems },
     );
     await b.context.close();
+    return true;
   });
 }
 
 /** 備考を書いた直後 */
 function crashAfterMemo(url: string): Promise<void> {
-  return withProfile(async (dir) => {
+  const what = "クリアして備考を書いた 0.5 秒後に急に終わっても、備考が残る";
+  return attempt(what, async (dir) => {
     const a = await open(dir, url);
     await a.page.selectOption("#size", "6");
-    await clearOne(a.page);
+    await clearOne(a.page, undefined, 50);
     await a.page.fill("#winMemo", "左下で迷った");
     await a.page.click("#winSave");
-    await sleep(1000);
+    await sleep(500);
     await a.kill();
+    if ((await clearsOnDisk(dir, url)) > 0) return false;
     const b = await open(dir, url);
     const after = await saved(b.page);
-    report(
-      "クリアして備考を書いた 1 秒後に急に終わっても、備考が残る",
-      after.memos.join() === "左下で迷った",
-      after,
-    );
+    report(what, after.memos.join() === "左下で迷った", after);
     await b.context.close();
+    return true;
   });
 }
 
-/** 記録を全部消した直後。消す前の記録は、ふつうに閉じてスマホに書かれている */
+/** 記録を全部消した直後（消す前の記録は、ふつうに閉じてスマホに書いておく）と、古い控えの片付け */
 function crashAfterErase(url: string): Promise<void> {
-  return withProfile(async (dir) => {
+  const what = "記録を全部消した 0.5 秒後に急に終わっても、消した記録は戻らない";
+  return attempt(what, async (dir) => {
     const a = await open(dir, url);
     await a.page.selectOption("#size", "6");
     await clearOne(a.page, undefined, 50);
     await a.context.close();
     const b = await open(dir, url);
-    const kept = await saved(b.page);
     await b.page.click("#recBtn");
     await b.page.click("#recClear");
     await b.page.click("#recClearYes");
-    await sleep(1000);
+    await sleep(500);
+    const kept = await changesIn(b.page);
     await b.kill();
+    if ((await clearsOnDisk(dir, url)) !== 1) return false;
     const c = await open(dir, url);
     const after = await saved(c.page);
-    report(
-      "記録を全部消した 1 秒後に急に終わっても、消した記録は戻らない",
-      kept.clears === 1 && after.clears === 0 && after.boards === 0,
-      { kept, after },
-    );
+    report(what, after.clears === 0 && after.boards === 0, after);
+    report("全部消すと、消す前の控えも捨てる", kept === 1, kept);
+
+    // もう 1 問クリアし、「全部消した」の印を 8 日前にして開き直す
+    await clearOne(c.page, undefined, 50);
+    await sleep(500);
+    const full = await changesIn(c.page);
+    await c.page.evaluate(() => {
+      const ledger = JSON.parse(localStorage.getItem("nekopatch-ledger-v1") ?? "null");
+      // 最後の印が、今のクリア
+      for (const id of Object.keys(ledger.applied).slice(0, -1))
+        ledger.applied[id] -= 8 * 24 * 60 * 60 * 1000;
+      localStorage.setItem("nekopatch-ledger-v1", JSON.stringify(ledger));
+    });
+    await c.page.reload();
+    await c.page.locator("#board > *").first().waitFor();
+    await sleep(500);
+    const left = [full, await changesIn(c.page), (await saved(c.page)).clears];
+    report("7 日を過ぎた控えだけを片付け、記録は変わらない", left.join() === "2,1,1", left);
     await c.context.close();
+    return true;
   });
 }
 
 /** 確かめ用のページ。本物の記録と控えに触らないこと */
 function trialIsSeparate(url: string, trial: string): Promise<void> {
-  return withProfile(async (dir) => {
+  const what = "確かめ用のページでも、クリアの直後に急に終わって記録が残る";
+  const prefix = "nekopatch-preview-";
+  return attempt(what, async (dir) => {
     const a = await open(dir, url);
     await a.page.selectOption("#size", "6");
     await clearOne(a.page, undefined, 50);
-    /** 本物の、記録のキーの値と、控えの件数 */
-    const real = (page: Page) =>
-      page.evaluate(async () => {
-        const keys = Object.keys(localStorage)
-          .filter((k) => k.startsWith("nekopatch-") && !k.startsWith("nekopatch-preview-"))
-          .sort();
-        const db = await new Promise<IDBDatabase>((done, fail) => {
-          const q = indexedDB.open("nekopatch-changes");
-          q.onsuccess = () => done(q.result);
-          q.onerror = () => fail(q.error);
-        });
-        const [store = ""] = [...db.objectStoreNames];
-        const count = await new Promise<number>((done) => {
-          const q = db.transaction(store).objectStore(store).count();
-          q.onsuccess = () => done(q.result);
-        });
-        db.close();
-        return JSON.stringify([keys.map((k) => [k, localStorage.getItem(k)]), count]);
-      });
     await a.context.close();
+    /** 本物の、記録のキーの値と、控えの件数 */
+    const real = async (page: Page) => [
+      await changesIn(page),
+      await page.evaluate(() =>
+        Object.entries(localStorage)
+          .filter(([k]) => k.startsWith("nekopatch-") && !k.startsWith("nekopatch-preview-"))
+          .sort(),
+      ),
+    ];
     const b = await open(dir, trial);
-    const before = await real(b.page);
+    const before = JSON.stringify(await real(b.page));
     await b.page.selectOption("#size", "6");
-    await clearOne(b.page, "nekopatch-preview-");
+    await clearOne(b.page, prefix, 50);
+    await sleep(500);
     await b.kill();
+    if ((await clearsOnDisk(dir, trial, prefix)) > 1) return false;
     const c = await open(dir, trial);
-    const after = await saved(c.page, "nekopatch-preview-");
+    const after = await saved(c.page, prefix);
+    const times = await c.page.locator("#trialTimes").textContent();
     const databases = await c.page.evaluate(async () =>
       (await indexedDB.databases()).map((d) => d.name).sort(),
     );
-    report(
-      "確かめ用のページでも、クリアの直後に急に終わって記録が残る",
-      after.clears === 2 && after.notice !== "",
-      after,
-    );
+    report(what, after.clears === 2 && after.notice !== "", { after, times });
     report(
       "確かめ用のページは、本物の記録と控えに触らない",
-      (await real(c.page)) === before &&
+      JSON.stringify(await real(c.page)) === before &&
         databases.join() === "nekopatch-changes,nekopatch-preview-changes",
       databases,
     );
     await c.context.close();
+    return true;
   });
 }
 
@@ -246,19 +300,23 @@ async function main(): Promise<void> {
   await site.up();
   const url = site.url("/nekopatch/");
   try {
-    // どれも待ち時間がほとんどで、別々の Chromium なので、同時に動かす
-    await Promise.all([
-      crashAfterClear(url, 1, 300),
-      crashAfterClear(url, 1, 3000),
-      crashAfterClear(url, 2, 8000),
+    // 同時に動かしすぎると、遅くなって巻き戻りが起きず、控えを読むのも間に合わなくなる。2 つずつにする
+    const jobs = [
+      // 1 匹ごとに間を空けて解くと、途中の盤面がスマホに書かれ、そこに巻き戻る
+      () => crashAfterClear(url, 1, 300, 1200),
+      () => crashAfterClear(url, 2, 500, 50),
       ...(only === undefined
         ? [
-            crashAfterMemo(url),
-            crashAfterErase(url),
-            trialIsSeparate(url, site.url("/nekopatch/preview/")),
+            () => crashAfterErase(url),
+            () => trialIsSeparate(url, site.url("/nekopatch/preview/")),
+            () => crashAfterMemo(url),
           ]
-        : []),
-    ]);
+        : [() => crashAfterClear(url, 1, 3000, 1200)]),
+    ];
+    const lane = async () => {
+      for (let job = jobs.shift(); job !== undefined; job = jobs.shift()) await job();
+    };
+    await Promise.all([lane(), lane()]);
   } finally {
     await site.down();
     rmSync(work, { recursive: true, force: true });

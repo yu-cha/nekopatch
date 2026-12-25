@@ -443,11 +443,6 @@ button:disabled {
   position: absolute;
 }
 /* 確かめ用のページだけに出す断り書き */
-.restored {
-  margin: 0;
-  font-size: 0.9rem;
-  font-weight: 700;
-}
 .trial {
   margin: 0;
   padding: 8px 12px;
@@ -728,4 +723,10 @@ button:disabled {
   display: flex;
   justify-content: flex-end;
   margin-top: 6px;
+}
+/* 控えから記録を戻したときの知らせ */
+.restored {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 700;
 }
